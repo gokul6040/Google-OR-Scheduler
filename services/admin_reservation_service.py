@@ -22,7 +22,7 @@ from database.repository import (
     ACTIVE_SCHEDULE_STATUSES, _plan_end_date, course_session_counts, course_target,
 )
 from scheduling.slot_config import SLOTS, known_slot, peak_booked, slot_def, valid_consecutive_block
-from services.shift_service import centre_timetable, load_shift_context
+from services.shift_service import STANDARD_NAME, centre_timetable, load_shift_context
 from services.patient_status_service import lock_patient
 
 
@@ -143,6 +143,11 @@ def _preview_reservation(
 
     if not patient.active:
         raise ValueError("This patient is inactive. Reactivate them before booking a new appointment.")
+    # School child with "Add in schedule" unticked: the planner leaves them out; staff may add by hand.
+    from services.school_children_schedule import not_in_schedule_ids
+    if patient.id in not_in_schedule_ids(session):
+        warn("SCHOOL_CHILD_NOT_IN_SCHEDULE",
+             'This school child is not in the schedule ("Add in schedule" is unticked). Add anyway?')
     if opening is not None:
         doctor = session.get(Therapist, opening.therapist_id)
         capability = doctor.department_id == opening.department_id or _optional_mapping_exists(session, TherapistCapability,
@@ -171,9 +176,21 @@ def _preview_reservation(
     )
     if partial:
         warn("PARTIAL_VISIT", "Only this slot will be reserved; it belongs to a continuous visit.")
+    # School-going clinicians are left out of planning; staff may still book them by hand.
+    from services.school_going_doctors import school_going_ids
+    school_going = school_going_ids(session)
+    # Staff-set working days: an off-day visit is allowed by hand after a warning.
+    from services.therapist_work_days import DAY_NAMES, days_for, work_days_map
+    work_days = work_days_map(session)
     slots = []
     superseded = set()
     for source in sources:
+        if source.therapist_id in school_going:
+            warn("THERAPIST_SCHOOL_GOING", "This doctor is school-going, so the planner does not schedule them. "
+                 "Add anyway only if this visit is really needed.")
+        if source.date.weekday() < 6 and source.date.weekday() not in days_for(work_days, source.therapist_id):
+            warn("THERAPIST_DAY_OFF", f"This doctor does not work on {DAY_NAMES[source.date.weekday()]}s. "
+                 "Add anyway only if this visit is really needed.")
         requirement = min(requirements, key=lambda item: (
             item.department_id != source.department_id, not item.active,
             item.assigned_therapist_id != source.therapist_id,
@@ -255,7 +272,7 @@ def _preview_reservation(
             warn("INACTIVE_THERAPIST", "The slot's therapist is inactive.")
         if slot["slot"] not in shift_context.therapist_sessions(therapist.id, therapist.location_id):
             shift = shift_context.therapist_shift(therapist.id, therapist.location_id)
-            warn("THERAPIST_OFF_SHIFT", f"This time is outside the doctor's shift ({shift.name if shift else 'Shift 1'}).")
+            warn("THERAPIST_OFF_SHIFT", f"This time is outside the doctor's shift ({shift.name if shift else STANDARD_NAME}).")
         if any(peak_booked({item.slot_index: 1}, slot["slot"]) for item in same_day):
             warn("PATIENT_CONFLICT", "The patient already has a booking at this time.")
         if any(_covers(item, target, slot["slot"]) for item in patient_absences):

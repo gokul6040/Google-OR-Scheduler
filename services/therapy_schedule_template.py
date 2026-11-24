@@ -52,11 +52,28 @@ def scheduled_template_enabled(flow: Any) -> bool:
     return uses_daily_template(flow) and getattr(flow.transport, "timed_schedule", False)
 
 
+# First WhatsApp offers go out at this IST time on the day before the visit (decided 23 Nov 2026).
+OFFER_SEND_TIME = time(11)
+
+
+def staff_addition_auto_offer(flow: Any, target: date) -> bool:
+    """Before the 11:00 send, a child staff add for tomorrow joins the 11:00 WhatsApp offers.
+
+    Decided 24 Nov 2026: "AT 11 AM WHAT ALL PEOPLE ARE THERE, THEY SHOULD BE SENT". After 11:00
+    staff choose "Send offer & wait for confirmation" themselves.
+    """
+    next_day = getattr(flow, "next_offer_date", None)
+    if next_day is None or target != next_day():
+        return False
+    send_at = datetime.combine(target - timedelta(days=1), OFFER_SEND_TIME, tzinfo=IST)
+    return datetime.now(IST) < send_at
+
+
 def schedule_initial_job(flow: Any, job: FlowJob, payload: dict, target: date) -> None:
-    """Hold saved tomorrow offers until 09:00 on the preceding IST day."""
+    """Hold saved tomorrow offers until OFFER_SEND_TIME (11:00) on the preceding IST day."""
     payload["template_profile"] = PROFILE
     if scheduled_template_enabled(flow):
-        send_at = datetime.combine(target - timedelta(days=1), time(9), tzinfo=IST)
+        send_at = datetime.combine(target - timedelta(days=1), OFFER_SEND_TIME, tzinfo=IST)
         payload.update(template_timed=True, not_before=send_at.timestamp())
         if datetime.now(IST) < send_at:
             job.status = "RETRY_WAIT"
@@ -200,7 +217,7 @@ def prepare_template_job(flow: Any, session: Session, job: FlowJob, payload: dic
         payload.update(session_override=True, session_expires_at=deadline)
         return True
     if target != now.date() + timedelta(days=1):
-        due = datetime.combine(target - timedelta(days=1), time(9), tzinfo=IST)
+        due = datetime.combine(target - timedelta(days=1), OFFER_SEND_TIME, tzinfo=IST)
         if due <= now:
             # Never schedule a retry in the past; that would loop until a limit stops it.
             flow._terminal(session, job, "The offer missed its sending time. Review the booking.")

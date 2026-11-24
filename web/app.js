@@ -132,7 +132,8 @@ const savePreviewLabel = result => result.autoOfferOnSave
   ? (result.messagingPaused ? "Save & queue offers (messaging OFF)" : result.liveMessaging ? "Save & send WhatsApp offers" : "Save & queue preview offers")
   : "Save as proposed";
 
-async function api(path, options = {}) {
+// The raw response (for file downloads); api() below reads it as JSON.
+async function apiFetch(path, options = {}) {
   const response = await fetch(workflowWorkspace ? `${workflowPrefix}${path}` : path, {
     ...options,
     headers: {
@@ -144,6 +145,11 @@ async function api(path, options = {}) {
   if (workflowWorkspace && response.status === 401) {
     document.dispatchEvent(new Event("test-workspace-login"));
   }
+  return response;
+}
+
+async function api(path, options = {}) {
+  const response = await apiFetch(path, options);
   let payload = {};
   try { payload = await response.json(); } catch { /* response guard */ }
   if (!response.ok) {
@@ -504,7 +510,10 @@ function updateDateDisplay() {
 function calendarGapRow(session, next, doctors) {
   if (!next || next.start <= session.end) return "";
   const lunch = doctors.some((doctor) => (doctor.breaks || []).some((item) => item.kind === "lunch" && item.start < next.start && item.end > session.end));
-  return `<div class="doctor-grid-row calendar-break-row"><div class="time-label">${escapeHtml(session.end)}</div><div class="calendar-break-label">${lunch ? "Lunch break" : "Break"} · ${escapeHtml(session.end)}–${escapeHtml(next.start)}</div></div>`;
+  // Taller for longer breaks: a 15-minute break is about a third of a 40-minute lunch.
+  const clock = (value) => Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5));
+  const breakMinutes = Math.max(5, clock(next.start) - clock(session.end));
+  return `<div class="doctor-grid-row calendar-break-row" style="--break-minutes:${breakMinutes}"><div class="time-label">${escapeHtml(session.end)}</div><div class="calendar-break-label">${lunch ? "Lunch break" : "Break"} · ${escapeHtml(session.end)}–${escapeHtml(next.start)}</div></div>`;
 }
 
 // What a doctor is doing in a session they do not work: their lunch, a break, or off shift.
@@ -850,13 +859,55 @@ function syncPatientCentreFilter(root) {
   makeSearchableSelect(select, "Search centres");
 }
 
-function renderPatientsView() {
-  const root = $("#view-patients");
+// The patients the search, Status and Centre filters leave (every page, not just the one shown).
+function filteredPatients() {
   const query = state.patientQuery.trim().toLowerCase();
-  const patients = state.patients.filter(item =>
+  return state.patients.filter(item =>
     (!query || `${item.name} ${item.code}`.toLowerCase().includes(query)) &&
     (state.patientStatusFilter === "all" || item.active === (state.patientStatusFilter === "active")) &&
     (!state.patientCentreFilter || (item.centres || []).includes(state.patientCentreFilter)));
+}
+
+// "Export to Excel": the filtered list, built by the server and downloaded straight away (nothing stored).
+async function exportPatients(button) {
+  const patients = filteredPatients();
+  if (!patients.length) {
+    toast("Nothing to export", "No patients match your search and filters.", "error");
+    return;
+  }
+  const filtered = Boolean(state.patientQuery.trim() || state.patientCentreFilter);
+  const label = `${state.patientStatusFilter}${filtered ? "-filtered" : ""}`;
+  button.disabled = true;
+  button.innerHTML = `${icon("download")}Exporting…`;
+  try {
+    const response = await apiFetch("/api/patients/export", {
+      method: "POST", body: JSON.stringify({ ids: patients.map((item) => item.id), label }),
+    });
+    if (!response.ok) {
+      let payload = {};
+      try { payload = await response.json(); } catch { /* response guard */ }
+      throw new Error(payload.error || "The export didn’t finish. Please try again.");
+    }
+    const name = (response.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/)?.[1] || "patients.xlsx";
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    toast("Exported", `${patients.length.toLocaleString("en-IN")} patient${patients.length === 1 ? "" : "s"} saved to ${name}.`);
+  } catch (error) {
+    toast("Couldn’t export", error.message, "error");
+  } finally {
+    button.disabled = false;
+    button.innerHTML = `${icon("download")}Export to Excel`;
+  }
+}
+
+function renderPatientsView() {
+  const root = $("#view-patients");
+  const patients = filteredPatients();
   const pageSize = 25;
   const pages = Math.max(1, Math.ceil(patients.length / pageSize));
   state.patientPage = Math.max(1, Math.min(state.patientPage, pages));
@@ -864,7 +915,7 @@ function renderPatientsView() {
   const rows = patients.slice(start, start + pageSize);
   if (!$("#patientSearch", root)) {
     root.innerHTML = `${pageHeading("Care directory", "Patients")}
-    <div class="directory-toolbar patient-directory-toolbar"><label class="search-field">${icon("search")}<input id="patientSearch" type="search" value="${escapeHtml(state.patientQuery)}" placeholder="Search by patient name or code" aria-label="Search patients"></label><label class="patient-status-filter">Status<select id="patientStatusFilter"><option value="all">All</option><option value="active">Active</option><option value="inactive">Inactive</option></select></label><label class="patient-status-filter patient-centre-filter">Centre<select id="patientCentreFilter" aria-label="Centre"><option value="">All centres</option></select></label><span class="soft-pill" id="patientMatchCount" role="status" aria-live="polite"></span>${mainWorkflowWorkspace ? zohoRefreshControls("patients") : ""}</div>
+    <div class="directory-toolbar patient-directory-toolbar"><label class="search-field">${icon("search")}<input id="patientSearch" type="search" value="${escapeHtml(state.patientQuery)}" placeholder="Search by patient name or code" aria-label="Search patients"></label><label class="patient-status-filter">Status<select id="patientStatusFilter"><option value="all">All</option><option value="active">Active</option><option value="inactive">Inactive</option></select></label><label class="patient-status-filter patient-centre-filter">Centre<select id="patientCentreFilter" aria-label="Centre"><option value="">All centres</option></select></label><span class="soft-pill" id="patientMatchCount" role="status" aria-live="polite"></span>${mainWorkflowWorkspace ? zohoRefreshControls("patients") : ""}<button type="button" class="secondary-button" id="patientExport" title="Download the patients listed by your search and filters as an Excel file">${icon("download")}Export to Excel</button></div>
     <div class="table-shell patient-directory-table"><table class="data-table"><thead><tr><th>Patient ID</th><th>Patient</th><th>Preference day</th><th>Preferred time</th><th>Status</th><th></th></tr></thead><tbody>
     </tbody></table><div class="table-footer"><span id="patientPageSummary"></span><div><button class="ghost-button" id="patientPrev">Previous</button><button class="ghost-button" id="patientNext">Next</button></div></div></div>`;
     $("#patientSearch", root).addEventListener("input", event => {
@@ -882,6 +933,7 @@ function renderPatientsView() {
       state.patientPage = 1;
       renderPatientsView();
     });
+    $("#patientExport", root).addEventListener("click", (event) => exportPatients(event.currentTarget));
     $("#patientPrev", root).addEventListener("click", () => { state.patientPage--; renderPatientsView(); });
     $("#patientNext", root).addEventListener("click", () => { state.patientPage++; renderPatientsView(); });
     if ($("[data-zoho-refresh]", root)) {
@@ -894,6 +946,7 @@ function renderPatientsView() {
   $("#patientStatusFilter", root).value = state.patientStatusFilter;
   syncPatientCentreFilter(root);
   $("#patientMatchCount", root).textContent = `${patients.length.toLocaleString("en-IN")} patients`;
+  $("#patientExport", root).disabled = !patients.length;
   $("#patientPageSummary", root).textContent = `Showing ${patients.length ? start + 1 : 0}–${Math.min(start + pageSize, patients.length)} of ${patients.length.toLocaleString("en-IN")}`;
   $("#patientPrev", root).disabled = state.patientPage === 1;
   $("#patientNext", root).disabled = state.patientPage === pages;
@@ -965,8 +1018,9 @@ async function openPatientPreferences(patient) {
         <div><h3>Scheduling status</h3><span id="patientCurrentStatus">${payload.patient.active ? "Active" : "Inactive"}</span></div>
         <button class="secondary-button" id="patientStatusAction" type="button">${payload.patient.active ? "Mark inactive" : "Reactivate"}</button>
       </section>
+      ${payload.school?.isSchool ? `<section class="school-schedule-editor"><label class="school-going-toggle"><input type="checkbox" id="patientInSchedule" ${payload.school.inSchedule ? "checked" : ""}><span><strong>Add in schedule</strong></span></label></section>` : ""}
       <section class="patient-plan-section" aria-labelledby="patientPlanTitle"><h3 id="patientPlanTitle">Plan</h3>${cancelStreakBadge(payload.cancelStreak)}
-        ${payload.plan?.length ? `<ul class="patient-plan-list">${payload.plan.map(therapy => `<li><h4>${escapeHtml(therapy.therapy)}</h4><dl><div><dt>Clinician</dt><dd>${escapeHtml(therapy.clinician || "Not assigned")}</dd></div><div><dt>Frequency</dt><dd>${escapeHtml(therapy.sessionsPerWeek)} ${therapy.sessionsPerWeek === 1 ? "session" : "sessions"}/week</dd></div><div><dt>Duration</dt><dd>${therapy.durationMonths ? `${escapeHtml(therapy.durationMonths)} ${therapy.durationMonths === 1 ? "month" : "months"}` : "Not recorded"}</dd></div><div><dt>Sessions</dt><dd>${escapeHtml(courseLabel({sessions: therapy.sessions || 0, target: therapy.target, complete: therapy.complete}))}</dd></div></dl></li>`).join("")}</ul>` : '<p class="patient-plan-empty">No active plan recorded.</p>'}
+        ${payload.plan?.length ? `<ul class="patient-plan-list">${payload.plan.map(therapy => `<li><h4>${escapeHtml(therapy.therapy)}</h4><dl><div><dt>Clinician</dt><dd>${escapeHtml(therapy.clinician || "Not assigned")}</dd></div><div><dt>Frequency</dt><dd>${escapeHtml(therapy.sessionsPerWeek)} ${therapy.sessionsPerWeek === 1 ? "session" : "sessions"}/week</dd></div><div><dt>Duration</dt><dd>${therapy.durationMonths ? `${escapeHtml(therapy.durationMonths)} ${therapy.durationMonths === 1 ? "month" : "months"}` : "Not recorded"}</dd></div><div><dt>Sessions</dt><dd>${payload.school?.isSchool && !payload.school.inSchedule ? '<span class="school-going-note">Not in schedule</span>' : therapy.schoolGoing ? '<span class="school-going-note">School-going doctor (not scheduled here)</span>' : escapeHtml(courseLabel({sessions: therapy.sessions || 0, target: therapy.target, complete: therapy.complete}))}</dd></div></dl></li>`).join("")}</ul>` : '<p class="patient-plan-empty">No active plan recorded.</p>'}
       </section>
       <form class="preference-form" id="patientPreferencesForm">
         <fieldset class="preference-days" id="patientPreferenceDays"><legend>Preferred days</legend>
@@ -985,6 +1039,21 @@ async function openPatientPreferences(patient) {
       statusAction.textContent = payload.patient.active ? "Mark inactive" : "Reactivate";
       renderPatientsView();
     }));
+    const inSchedule = $("#patientInSchedule", drawer);
+    inSchedule?.addEventListener("change", async () => {
+      const wanted = inSchedule.checked;
+      inSchedule.disabled = true;
+      try {
+        await api(`/api/patients/${payload.patient.id}/schedule`, { method: "POST", body: JSON.stringify({ inSchedule: wanted }) });
+        toast(wanted ? "Added in schedule" : "Not in schedule",
+          wanted ? "Scheduled again from the next plan." : "Left out from the next plan. Visits already booked stay.");
+        openPatientPreferences(patient);
+      } catch (error) {
+        inSchedule.checked = !wanted;
+        inSchedule.disabled = false;
+        toast("Not saved", error.message, "error");
+      }
+    });
     wirePreferenceTimeShortcuts(drawer);
     $("#patientPreferencesForm", drawer).addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -1111,7 +1180,7 @@ function openPatientStatusDialog(patient, onSaved) {
   if (active) checkActivation();
 }
 
-const teamFilters = { query: "", status: "all", department: "", location: "", shift: "" };
+const teamFilters = { query: "", status: "all", schoolGoing: "all", workDays: "all", department: "", location: "", shift: "" };
 const TEAM_PAGE_SIZE = 30;
 let teamDirectory = null;
 let teamPage = 1;
@@ -1119,7 +1188,7 @@ let teamMatches = [];  // Clinicians the current search and filters show (all pa
 
 // Status, department and location live in one Filters drawer, like the Schedule page.
 function teamFilterCount() {
-  return (teamFilters.status !== "all") + Boolean(teamFilters.department) + Boolean(teamFilters.location) + Boolean(teamFilters.shift);
+  return (teamFilters.status !== "all") + (teamFilters.schoolGoing !== "all") + (teamFilters.workDays !== "all") + Boolean(teamFilters.department) + Boolean(teamFilters.location) + Boolean(teamFilters.shift);
 }
 
 // Shift filter value: "" (all), "none" (no active shift, at any centre the Location filter allows),
@@ -1164,13 +1233,15 @@ function ensureTeamFilterDrawer(departments, locations) {
   drawer.innerHTML = `<div class="drawer-header"><div><p class="eyebrow">Clinical team</p><h2 id="teamFilterTitle">Filters</h2></div><button class="icon-button" data-close-team-filters aria-label="Close filters">${icon("close")}</button></div>
     <form id="teamFilterForm" class="drawer-body filter-form">
       <label>Status<select id="teamStatusFilter"><option value="all">All</option><option value="active">Active</option><option value="inactive">Inactive</option></select></label>
+      <label>School going<select id="teamSchoolGoingFilter"><option value="all">All</option><option value="yes">School going</option><option value="no">Not school going</option></select></label>
+      <label>Working days<select id="teamWorkDaysFilter"><option value="all">All</option><option value="part">Part week</option><option value="full">Full week (Mon–Sat)</option></select></label>
       <label>Department<select id="teamDepartmentFilter">${options(departments, "All departments")}</select></label>
       <label>Location<select id="teamLocationFilter">${options(locations, "All locations")}</select></label>
       <label>Shift<select id="teamShiftFilter"></select><span class="filter-hint" id="teamShiftHint">Pick a location to filter by a specific shift.</span></label>
     </form>
     <div class="drawer-footer"><button class="ghost-button" type="button" id="clearTeamFilters">Clear all</button><button class="primary-button" type="button" id="applyTeamFilters">Show clinicians</button></div>`;
   document.body.append(drawer);
-  const fields = [["#teamStatusFilter", "status"], ["#teamDepartmentFilter", "department"], ["#teamLocationFilter", "location"], ["#teamShiftFilter", "shift"]];
+  const fields = [["#teamStatusFilter", "status"], ["#teamSchoolGoingFilter", "schoolGoing"], ["#teamWorkDaysFilter", "workDays"],["#teamDepartmentFilter", "department"], ["#teamLocationFilter", "location"], ["#teamShiftFilter", "shift"]];
   // Rebuild the Shift list for a location; a shift from another centre resets to All shifts.
   const refreshShifts = (location, wanted) => {
     const select = $("#teamShiftFilter", drawer);
@@ -1194,7 +1265,7 @@ function ensureTeamFilterDrawer(departments, locations) {
     renderTeamView();
   });
   $("#clearTeamFilters", drawer).addEventListener("click", () => {
-    Object.assign(teamFilters, { status: "all", department: "", location: "", shift: "" });
+    Object.assign(teamFilters, { status: "all", schoolGoing: "all", workDays: "all", department: "", location: "", shift: "" });
     sync();
     teamPage = 1;
     renderTeamView();
@@ -1329,6 +1400,8 @@ function renderTeamView() {
   const matches = teamDirectory.therapists.filter((item) =>
     (!query || `${item.name} ${item.code}`.toLowerCase().includes(query)) &&
     (teamFilters.status === "all" || item.active === (teamFilters.status === "active")) &&
+    (teamFilters.schoolGoing === "all" || Boolean(item.schoolGoing) === (teamFilters.schoolGoing === "yes")) &&
+    (teamFilters.workDays === "all" || (therapistWorkDays(item).length < 6) === (teamFilters.workDays === "part")) &&
     (!teamFilters.department || item.department === teamFilters.department) &&
     (!teamFilters.location || item.location === teamFilters.location) &&
     (!teamFilters.shift || teamShiftKey(item) === teamFilters.shift));
@@ -1352,7 +1425,7 @@ function renderTeamView() {
   $("#teamFooter", root).textContent = `Showing ${matches.length ? start + 1 : 0}–${Math.min(start + TEAM_PAGE_SIZE, matches.length)} of ${matches.length.toLocaleString("en-IN")} · week of ${formatDate(parseLocalDate(teamDirectory.weekStart), { day: "numeric", month: "long", year: "numeric" })}`;
   $("#teamPrev", root).disabled = teamPage === 1;
   $("#teamNext", root).disabled = teamPage === pages;
-  $("tbody", root).innerHTML = rows.length ? rows.map((item) => { const capacityLabel = item.capacity == null ? "Not supplied" : item.capacity; const utilization = item.capacity ? Math.min(100, Math.round(item.appointments / item.capacity * 100)) : 0; return `<tr><td class="team-pick-cell"><input type="checkbox" data-team-pick="${item.id}" ${teamSelection.has(item.id) ? "checked" : ""} aria-label="Select ${escapeHtml(item.name)}"></td><td><div class="person-cell"><span class="avatar">${escapeHtml(initials(item.name))}</span><span><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.code)}</small></span></div></td><td>${escapeHtml(item.department)}</td><td>${escapeHtml(item.location)}</td><td class="team-shift-cell">${teamShiftCell(item)}</td><td><div style="display:flex;align-items:center;gap:10px"><div class="progress-track"><div class="progress-fill" style="width:${utilization}%"></div></div><span style="white-space:nowrap">${item.appointments} / ${capacityLabel}</span></div></td><td><button class="status-pill patient-status-button ${item.active ? "status-confirmed" : "status-needs_rescheduling"}" type="button" data-therapist-status="${item.id}" aria-haspopup="dialog" aria-label="${item.active ? "Active" : "Inactive"} — change scheduling status for ${escapeHtml(item.name)}">${item.active ? "Active" : "Inactive"} ${icon("chevron-right")}</button></td></tr>`; }).join("")
+  $("tbody", root).innerHTML = rows.length ? rows.map((item) => { const capacityLabel = item.capacity == null ? "Not supplied" : item.capacity; const utilization = item.capacity ? Math.min(100, Math.round(item.appointments / item.capacity * 100)) : 0; return `<tr data-open-therapist="${item.id}"><td class="team-pick-cell"><input type="checkbox" data-team-pick="${item.id}" ${teamSelection.has(item.id) ? "checked" : ""} aria-label="Select ${escapeHtml(item.name)}"></td><td><button type="button" class="patient-open-button person-cell" data-therapist-details="${item.id}" aria-label="Open details for ${escapeHtml(item.name)}"><span class="avatar">${escapeHtml(initials(item.name))}</span><span><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.code)}</small>${item.schoolGoing ? '<span class="school-going-tag">School going</span>' : ""}${therapistWorkDays(item).length < 6 ? `<span class="work-days-tag">${escapeHtml(workDaysLabel(therapistWorkDays(item)))}</span>` : ""}</span></button></td><td>${escapeHtml(item.department)}</td><td>${escapeHtml(item.location)}</td><td class="team-shift-cell">${teamShiftCell(item)}</td><td><div style="display:flex;align-items:center;gap:10px"><div class="progress-track"><div class="progress-fill" style="width:${utilization}%"></div></div><span style="white-space:nowrap">${item.appointments} / ${capacityLabel}</span></div></td><td><button class="status-pill patient-status-button ${item.active ? "status-confirmed" : "status-needs_rescheduling"}" type="button" data-therapist-status="${item.id}" aria-haspopup="dialog" aria-label="${item.active ? "Active" : "Inactive"} — change scheduling status for ${escapeHtml(item.name)}">${item.active ? "Active" : "Inactive"} ${icon("chevron-right")}</button></td></tr>`; }).join("")
     : '<tr><td colspan="7">No clinicians match your search and filters.</td></tr>';
   bindTeamShiftControls(root, rows);
   $$("[data-therapist-status]", root).forEach(button => button.addEventListener("click", () => {
@@ -1363,6 +1436,115 @@ function renderTeamView() {
       ($(`[data-therapist-status="${therapist.id}"]`, root) || $("#teamSearch", root)).focus();
     });
   }));
+  $$("[data-therapist-details]", root).forEach(button => button.addEventListener("click", () => {
+    const therapist = rows.find(item => String(item.id) === button.dataset.therapistDetails);
+    if (therapist) openTherapistDetails(therapist);
+  }));
+  $$("[data-open-therapist]", root).forEach(row => row.addEventListener("click", event => {
+    if (event.target.closest("button, a, input, select, textarea, label")) return;
+    const therapist = rows.find(item => String(item.id) === row.dataset.openTherapist);
+    if (therapist) openTherapistDetails(therapist);
+  }));
+}
+
+// Clinician panel (right side): scheduling status, working days and the "School going" setting.
+const WORK_DAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+function therapistWorkDays(therapist) {
+  return Array.isArray(therapist.workDays) && therapist.workDays.length ? therapist.workDays : [0, 1, 2, 3, 4, 5];
+}
+
+function workDaysLabel(days) {
+  return days.map((day) => WORK_DAY_LABELS[day]).join(" · ");
+}
+
+function ensureTherapistDetailsDrawer() {
+  let drawer = $("#therapistDetailsDrawer");
+  if (drawer) return drawer;
+  drawer = document.createElement("aside");
+  drawer.id = "therapistDetailsDrawer";
+  drawer.className = "drawer";
+  drawer.setAttribute("aria-hidden", "true");
+  drawer.setAttribute("aria-labelledby", "therapistDetailsTitle");
+  document.body.append(drawer);
+  return drawer;
+}
+
+function openTherapistDetails(therapist) {
+  const drawer = ensureTherapistDetailsDrawer();
+  const paint = () => {
+    drawer.innerHTML = `<div class="drawer-header"><div><p class="eyebrow">Clinician</p><h2 id="therapistDetailsTitle">${escapeHtml(therapist.name)}</h2><p>${escapeHtml(therapist.code)}</p></div><button class="icon-button" data-close-therapist-details aria-label="Close">${icon("close")}</button></div>
+      <div class="drawer-body">
+        <dl class="therapist-details-facts">
+          <div><dt>Department</dt><dd>${escapeHtml(therapist.department)}</dd></div>
+          <div><dt>Location</dt><dd>${escapeHtml(therapist.location)}</dd></div>
+          <div><dt>Shift</dt><dd>${escapeHtml(therapist.shiftName || "Regular Shift")}</dd></div>
+        </dl>
+        <section class="patient-status-editor" aria-label="Scheduling status">
+          <div><h3>Scheduling status</h3><span id="therapistCurrentStatus">${therapist.active ? "Active" : "Inactive"}</span></div>
+          <button class="secondary-button" id="therapistStatusAction" type="button">${therapist.active ? "Mark inactive" : "Mark active"}</button>
+        </section>
+        <form class="preference-form school-going-form" id="therapistSchoolGoingForm">
+          <fieldset class="preference-days" id="therapistWorkDays"><legend>Working days</legend>
+            <div class="preference-day-options">${WORK_DAY_LABELS.map((label, day) => `<label class="preference-day"><input type="checkbox" value="${day}" ${therapistWorkDays(therapist).includes(day) ? "checked" : ""}><span>${label}</span></label>`).join("")}</div>
+          </fieldset>
+          <label class="school-going-toggle"><input type="checkbox" name="schoolGoing" ${therapist.schoolGoing ? "checked" : ""}><span><strong>School going</strong></span></label>
+          <p class="patient-status-error" role="alert" hidden></p>
+          <button class="primary-button" type="submit">Save</button>
+        </form>
+      </div>`;
+    $("[data-close-therapist-details]", drawer).addEventListener("click", closeDrawers);
+    $("#therapistStatusAction", drawer).addEventListener("click", () => openTherapistStatusDialog(therapist, () => {
+      renderTeamView();
+      paint();
+    }));
+    const form = $("#therapistSchoolGoingForm", drawer);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = $('button[type="submit"]', form);
+      const errorNote = $(".patient-status-error", form);
+      const schoolGoing = form.elements.schoolGoing.checked;
+      const days = $$("#therapistWorkDays input:checked", form).map((input) => Number(input.value));
+      if (!days.length) {
+        errorNote.textContent = "Tick at least one working day.";
+        errorNote.hidden = false;
+        return;
+      }
+      const daysChanged = days.join(",") !== therapistWorkDays(therapist).join(",");
+      const schoolChanged = schoolGoing !== Boolean(therapist.schoolGoing);
+      if (!daysChanged && !schoolChanged) { closeDrawers(); return; }
+      button.disabled = true;
+      button.textContent = "Saving…";
+      errorNote.hidden = true;
+      try {
+        if (daysChanged) {
+          const saved = await api(`/api/therapists/${therapist.id}/work-days`, {
+            method: "POST", body: JSON.stringify({ days }),
+          });
+          therapist.workDays = saved.workDays;
+        }
+        if (schoolChanged) {
+          const result = await api(`/api/therapists/${therapist.id}/school-going`, {
+            method: "POST", body: JSON.stringify({ schoolGoing }),
+          });
+          therapist.schoolGoing = result.schoolGoing;
+        }
+        renderTeamView();
+        toast("Clinician saved", [
+          daysChanged ? `Working days: ${workDaysLabel(therapist.workDays)}. New plans book them only on these days.` : "",
+          schoolChanged ? (therapist.schoolGoing ? "Marked school going: not scheduled from the next plan." : "No longer school going: scheduled again from the next plan.") : "",
+        ].filter(Boolean).join(" "));
+        closeDrawers();
+      } catch (error) {
+        errorNote.textContent = error.message;
+        errorNote.hidden = false;
+        button.disabled = false;
+        button.textContent = "Save";
+      }
+    });
+  };
+  paint();
+  openDrawer("therapistDetailsDrawer");
 }
 
 // ---------------------------------------------------------------------------
@@ -1600,18 +1782,19 @@ function shiftEditorMarkup(data) {
     : !data.lengthLocked ? `The first session sets the session length for this centre: now ${length} minutes.`
     : editor.isDefault ? "Default shift · clinicians without another shift work these hours."
     : editor.status === "draft" ? "Draft · not used for scheduling yet." : "In use for scheduling.";
-  const saveButtons = inactive ? `<button class="primary-button" type="button" id="reactivateShift">Reactivate</button>`
+  // Save sits at the top, beside Deactivate/Delete (user request, 20 Nov 2026); form= ties it to the form below.
+  const saveButtons = inactive ? `<button class="primary-button compact-button" type="button" id="reactivateShift">Reactivate</button>`
     : editor.isDefault || editor.status === "active"
-    ? `<button class="primary-button" type="submit" data-activate="true">Save</button>`
-    : `<button class="secondary-button" type="submit" data-activate="false">Save draft</button><button class="primary-button" type="submit" data-activate="true">Save and use</button>`;
-  return `<div class="panel-header"><div><h2 id="shiftEditorTitle">${isNew ? "New shift" : escapeHtml(editor.name)}</h2><p>${note}</p></div>${canDeactivate ? `<button class="danger-button compact-button" type="button" id="archiveShift">${editor.standard || editor.id === null ? "Deactivate shift" : "Delete shift"}</button>` : ""}</div>
+    ? `<button class="primary-button compact-button" type="submit" form="shiftEditorForm" data-activate="true">Save</button>`
+    : `<button class="secondary-button compact-button" type="submit" form="shiftEditorForm" data-activate="false">Save draft</button><button class="primary-button compact-button" type="submit" form="shiftEditorForm" data-activate="true">Save and use</button>`;
+  const archiveButton = canDeactivate ? `<button class="danger-button compact-button" type="button" id="archiveShift">${editor.standard || editor.id === null ? "Deactivate shift" : "Delete shift"}</button>` : "";
+  return `<div class="panel-header"><div><h2 id="shiftEditorTitle">${isNew ? "New shift" : escapeHtml(editor.name)}</h2><p>${note}</p></div><div class="shift-editor-actions">${archiveButton}${saveButtons}</div></div>
     <form class="shift-editor" id="shiftEditorForm">
-      <label class="shift-name-field">Name<input id="shiftName" maxlength="80" value="${escapeHtml(editor.name)}" ${editor.isDefault ? "readonly" : ""} required></label>
+      <p class="replacement-error" id="shiftError" role="alert" hidden></p>
+      ${warnings}
+      <label class="shift-name-field">Name<input id="shiftName" maxlength="80" value="${escapeHtml(editor.name)}" required></label>
       <div class="table-shell shift-rows"><table class="data-table"><thead><tr><th>Type</th><th>Start</th><th>End</th><th><span class="visually-hidden">Remove</span></th></tr></thead><tbody>${rows}</tbody></table></div>
       <div class="shift-row-actions"><button class="ghost-button" type="button" id="addSession">${icon("plus")}Add session</button><button class="ghost-button" type="button" id="addBreak">${icon("plus")}Add break</button></div>
-      ${warnings}
-      <p class="replacement-error" id="shiftError" role="alert" hidden></p>
-      <div class="shift-save-actions">${saveButtons}</div>
     </form>`;
 }
 
@@ -1632,7 +1815,7 @@ function readShiftRows(root) {
 
 function bindShiftEditor(root, data) {
   if (shiftEditor.status === "inactive") {
-    // A deactivated Shift 1 is shown as it was; it can only be reactivated.
+    // A deactivated default shift is shown as it was; it can only be reactivated.
     $$("#shiftEditorForm input, #shiftEditorForm select, [data-row-remove], #addSession, #addBreak", root)
       .forEach((element) => { element.disabled = true; });
     $("#reactivateShift", root)?.addEventListener("click", async () => {
@@ -1683,7 +1866,7 @@ function bindShiftEditor(root, data) {
     event.preventDefault();
     readShiftRows(root);
     const activate = event.submitter?.dataset.activate === "true";
-    $$("button", event.currentTarget).forEach((button) => { button.disabled = true; });
+    $$('#shiftEditorForm button, .shift-editor-actions button', root).forEach((button) => { button.disabled = true; });
     try {
       const result = await postShiftChange("/api/shifts", { id: shiftEditor.id, isDefault: shiftEditor.isDefault,
         locationId: Number(state.shiftLocation), name: shiftEditor.name, items: shiftEditor.items, activate });
@@ -1975,7 +2158,10 @@ function renderGeneratorResults(result) {
     </div>
     <section class="panel"><div class="panel-header"><div><h2>Unmet demand</h2><p>Clear reasons for every session the planner could not place.</p></div><span class="soft-pill">${result.unmet.length.toLocaleString("en-IN")} requirements</span></div>
       ${result.unmet.length ? `<div class="unmet-list">${result.unmet.map((item) => `<div class="unmet-row"><strong>${escapeHtml(item.patientCode)}</strong><span>${escapeHtml(item.therapy)}</span><span class="unmet-reasons"><strong>Primary: ${escapeHtml(item.reasonLabel)}</strong>${item.secondaryReasonLabels?.length ? `<small>Also affected by: ${item.secondaryReasonLabels.map(escapeHtml).join(" · ")}</small>` : `<small>No additional blocking reason detected</small>`}</span><strong>${item.missing_sessions}</strong></div>`).join("")}</div>` : `<div class="panel-empty">${icon("check")}<strong>All requested sessions were placed</strong><span>No unmet therapy demand remains in this planning window.</span></div>`}
-    </section>`;
+    </section>
+    ${result.schoolGoing?.length ? `<section class="panel"><div class="panel-header"><div><h2>Left out on purpose</h2><p>School-going doctors, or school children not added in schedule. The planner does not schedule these.</p></div><span class="soft-pill">${result.schoolGoing.length.toLocaleString("en-IN")} therapies</span></div>
+      <div class="unmet-list">${result.schoolGoing.map((item) => `<div class="unmet-row"><strong>${escapeHtml(item.patientCode)}</strong><span>${escapeHtml(item.therapy)} · ${escapeHtml(item.therapist)}</span><span class="unmet-reasons"><strong>${escapeHtml(item.reasonLabel)}</strong><small>Not counted as missed</small></span><strong>${escapeHtml(item.sessionsPerWeek)}/week</strong></div>`).join("")}</div>
+    </section>` : ""}`;
 }
 
 function bindSavePreview() {
@@ -2134,7 +2320,7 @@ function showReplacementCandidates(groups) {
   const bookingUrl = action => emptyBooking ? `/api/calendar/${action}` : `/api/appointments/${group.appointmentId}/${action}`;
   let version = 0, searchTimer = null, suggestionsMode = !emptyBooking, saving = false, submittedMode = null;
   let slotVersion = 0, contextReady = emptyBooking, choosingPatientId = null;
-  const canMessage = workflowWorkspace && !emptyBooking;
+  const canMessage = workflowWorkspace;
   const current = () => drawer.dataset.reservationInstance === instance && drawer.classList.contains("open") && Boolean($("#replacementConfirm",drawer));
   drawer.innerHTML = `<div class="drawer-header"><div><p class="eyebrow">${emptyBooking ? "Calendar appointment" : "Released appointment"}</p><h2 id="appointmentDrawerTitle">${emptyBooking ? "Add appointment" : "Possible replacements"}</h2></div><button class="icon-button" data-close-appointment aria-label="Close">${icon("close")}</button></div>
     <div class="drawer-body"><p class="candidate-intro">Choose a patient to reserve this opening. Scheduling mismatches are warnings; the admin may proceed after reviewing them.</p>
@@ -2147,7 +2333,7 @@ function showReplacementCandidates(groups) {
       <div id="replacementPatientList" class="replacement-patient-list" aria-live="polite"></div>
       <div id="replacementReview" class="replacement-review"><p class="candidate-intro">Select any patient to see warnings and confirmation options.</p></div>
       <div id="replacementError" class="replacement-error" role="alert" hidden></div>
-    </div><div class="drawer-footer replacement-footer"><button class="primary-button" id="replacementConfirm" disabled>Confirm without messaging</button><button class="secondary-button" id="replacementMessage" disabled title="${canMessage ? "Queue a WhatsApp offer and wait for the parent to confirm" : "Messaging is available for released appointments in the test workspace"}">${canMessage ? "Send offer & wait for confirmation" : "Confirm with messaging"}</button><p>Without messaging confirms immediately.${canMessage ? " Sending an offer holds the slot as pending until the parent replies Yes. In preview mode, no real message is sent." : " No message is sent."}</p></div>`;
+    </div><div class="drawer-footer replacement-footer"><button class="primary-button" id="replacementConfirm" disabled>Confirm without messaging</button><button class="secondary-button" id="replacementMessage" disabled title="${canMessage ? "Queue a WhatsApp offer and wait for the parent to confirm" : "Messaging is available for released appointments in the test workspace"}">${canMessage ? "Send offer & wait for confirmation" : "Confirm with messaging"}</button><p id="replacementFooterNote">Without messaging confirms immediately.${canMessage ? " Sending an offer holds the slot as pending until the parent replies Yes. In preview mode, no real message is sent." : " No message is sent."}</p></div>`;
   $('[data-close-appointment]', drawer).addEventListener("click", closeDrawers);
   openDrawer("appointmentDrawer");
 
@@ -2171,10 +2357,17 @@ function showReplacementCandidates(groups) {
       if (!current() || latest !== version) return;
       preview = data; requestId = newRequestId();
       $("#replacementReview", drawer).innerHTML = `<h3>${escapeHtml(item.name)}</h3><p>${escapeHtml(item.code)} · ${data.slots.length} session(s) · ${data.slots.map(slot => escapeHtml(slot.time)).join(", ")}</p>${data.warnings.length ? `<div class="replacement-warnings" role="status"><strong>${data.warnings.length} warning(s) — admin can override</strong><ul>${data.warnings.map(warning => `<li>${escapeHtml(warning.message)}</li>`).join("")}</ul><p>Reserve anyway confirms your choice and records these warnings.</p></div>` : '<div class="replacement-match">No scheduling mismatches found.</div>'}`;
-      $("#replacementConfirm", drawer).textContent = data.warnings.length ? "Reserve anyway without messaging" : "Confirm without messaging";
+      const autoOffer = canMessage && data.autoOffer === true;
+      $("#replacementConfirm", drawer).textContent = autoOffer
+        ? (data.warnings.length ? "Reserve anyway & send WhatsApp at 11 AM" : "Add & send WhatsApp at 11 AM")
+        : (data.warnings.length ? "Reserve anyway without messaging" : "Confirm without messaging");
       $("#replacementConfirm", drawer).disabled = false;
       if(canMessage) $("#replacementMessage", drawer).textContent = data.warnings.length ? "Send offer anyway & wait for confirmation" : "Send offer & wait for confirmation";
-      $("#replacementMessage", drawer).disabled = !canMessage;
+      $("#replacementMessage", drawer).hidden = autoOffer;
+      $("#replacementMessage", drawer).disabled = !canMessage || autoOffer;
+      $("#replacementFooterNote", drawer).textContent = autoOffer
+        ? "Before 11 AM: this child gets the WhatsApp offer with everyone else at 11 AM and stays pending until the parent replies."
+        : `Without messaging confirms immediately.${canMessage ? " Sending an offer holds the slot as pending until the parent replies Yes. In preview mode, no real message is sent." : " No message is sent."}`;
       $("#replacementReview", drawer).scrollIntoView({behavior:"smooth",block:"nearest"});
     } catch (error) {if(current() && latest === version) {$("#replacementError",drawer).hidden=false; $("#replacementError",drawer).textContent=error.message;}}
     finally { if (latest === version) choosingPatientId = null; }
@@ -2282,7 +2475,7 @@ function showReplacementCandidates(groups) {
       return;
     }
     const bookingPatient=selectedPatient, bookingPreview=preview, bookingVersion=version;
-    const message = mode === "with_messaging";
+    let message = mode === "with_messaging";
     submittedMode=mode; saving=true;
     $("#replacementError",drawer).hidden=true;
     const inputs=$$("button, input, select",drawer).filter(input=>!input.hasAttribute("data-close-appointment"));
@@ -2292,13 +2485,16 @@ function showReplacementCandidates(groups) {
     try {
       const result=await api(bookingUrl("reserve"),{method:"POST",body:JSON.stringify({...group.emptySlot,patientId:bookingPatient.id,wholeVisit:bookingPreview.whole_visit,previewToken:bookingPreview.preview_token,requestId,overrideWarnings:bookingPreview.warnings.length>0,mode})});
       saved=true;
+      message = message || Boolean(result.offer_token);
       if(message && result.mode === "preview") {
         try { await api("/api/process",{method:"POST",body:"{}"}); }
         catch { toast("Offer queued", "Open Operations to check queue processing."); }
       }
       if(current()) closeDrawers();
-      toast(message ? "Offer saved" : "Slot reserved", message
-        ? `${bookingPatient.name}: ${formatStatus(result.status)}. Track the offer and reply in WhatsApp controls.`
+      toast(message ? "Offer saved" : "Slot reserved", result.message_note
+        ? `${bookingPatient.name}: ${result.message_note}`
+        : message
+        ? `${bookingPatient.name}: ${formatStatus(result.status)}. ${result.autoOffer ? "The WhatsApp offer goes at 11 AM with everyone else." : "Track the offer and reply in WhatsApp controls."}`
         : `${bookingPatient.name}: ${result.appointment_ids.length} session(s) confirmed without messaging.`);
       state.overview=await api("/api/overview");await loadSchedule();
       if(state.activeView==="operations") await loadOperationsView();

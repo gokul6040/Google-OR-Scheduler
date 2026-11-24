@@ -256,9 +256,11 @@ main { padding: 32px clamp(20px, 3vw, 42px) 48px; }
 .day-header.is-today strong { color: white; background: var(--teal-700); }
 .week-grid-row { min-height: 76px; border-bottom: 1px solid var(--ink-150); }
 .week-cell { display: flex; min-width: 0; gap: 3px; padding: 4px; border-right: 1px solid var(--ink-150); }
-.calendar-break-row { min-height: 40px; }
-.calendar-break-row .time-label { align-items: center; padding-block: 8px; }
-.calendar-break-label { grid-column: 2 / -1; display: flex; align-items: center; padding: 8px 16px; color: var(--ink-600); background: var(--ink-100); font-size: .72rem; }
+/* Break height follows its length (1.9px a minute: a 40-minute lunch matches a session row's 76px,
+   a 15-minute break is about a third of it). Must beat .doctor-grid-row's min-height below. */
+.doctor-grid-row.calendar-break-row { min-height: max(30px, calc(var(--break-minutes, 15) * 1.9px)); }
+.calendar-break-row .time-label { align-items: center; padding-block: 4px; }
+.calendar-break-label { grid-column: 2 / -1; display: flex; align-items: center; padding: 4px 16px; color: var(--ink-600); background: var(--ink-100); font-size: .72rem; }
 .week-cell .appointment-card { min-width: 0; min-height: 66px; padding: 7px 6px 5px 8px; flex: 1; }
 .week-cell .appointment-card strong { padding-right: 0; }
 .week-cell .card-time { display: none; }
@@ -454,6 +456,11 @@ main { padding: 32px clamp(20px, 3vw, 42px) 48px; }
 .assistant-title { display: flex; align-items: center; gap: 9px; }
 .wa-title { display: flex; align-items: center; gap: 9px; }
 .wa-title svg { width: 24px; height: 24px; flex: 0 0 auto; }
+.wa-panel > .panel-header { flex-wrap: wrap; gap: 10px; }
+.wa-school-switch { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
+.wa-school-switch:empty { display: none; }
+.wa-school-on { background: #e7f6ec; color: #1f7a3d; }
+.wa-school-off { background: #fdecec; color: #a12d2d; }
 .assistant-ai-icon { display: inline-grid; width: 28px; height: 28px; flex: 0 0 auto; place-items: center; color: var(--teal-700); background: var(--teal-100); border-radius: 9px; }
 .assistant-ai-icon svg { width: 17px; height: 17px; stroke-width: 2; }
 .assistant-header-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
@@ -712,8 +719,11 @@ input::placeholder, textarea::placeholder { color: var(--ink-400); }
 .shift-rows td { padding-block: 6px; }
 .shift-rows select, .shift-rows input { min-height: 34px; padding: 5px 8px; }
 .shift-rows input[readonly] { color: var(--ink-500); background: var(--ink-50); }
-.shift-row-actions, .shift-save-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.shift-save-actions { justify-content: flex-end; }
+.shift-row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+/* Save / Save and use sit at the top beside Deactivate or Delete shift. */
+.shift-editor-panel .panel-header { flex-wrap: wrap; gap: 10px; }
+.shift-editor-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
+.shift-editor-actions .compact-button { white-space: nowrap; }
 .shift-warnings { display: flex; gap: 10px; padding: 12px 14px; color: #8a4b08; background: #fff6e8; border: 1px solid #f3d29a; border-radius: 10px; font-size: .78rem; }
 .shift-warnings svg { flex: 0 0 auto; width: 18px; height: 18px; }
 .shift-warnings ul { margin: 6px 0; padding-left: 18px; }
@@ -742,3 +752,18 @@ input::placeholder, textarea::placeholder { color: var(--ink-400); }
 }
 
 .shift-check-note { margin-top: 4px; color: #8a4b08; font-size: .8rem; font-weight: 600; }
+
+/* School-going clinicians (24 Nov 2026): tag in the team list, panel setting, plan note. */
+.school-going-tag { display: inline-block; width: fit-content; margin-top: 4px; padding: 2px 8px; border-radius: 999px; background: #fff4e0; color: #8a4b08; font-size: .72rem; font-weight: 700; }
+.school-going-note { color: #8a4b08; font-weight: 600; }
+.therapist-details-facts { display: grid; gap: 10px; margin: 0 0 18px; }
+.therapist-details-facts div { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 10px; }
+.therapist-details-facts dt { color: var(--muted, #64748b); font-weight: 600; }
+.therapist-details-facts dd { margin: 0; }
+.school-going-form { margin-top: 18px; }
+.school-schedule-editor { margin-bottom: 18px; padding-bottom: 16px; border-bottom: 1px solid var(--ink-150); }
+.school-going-toggle { display: inline-flex; align-items: center; gap: 8px; width: fit-content; cursor: pointer; }
+.school-going-toggle input { width: 16px; height: 16px; min-height: 0; margin: 0; padding: 0; flex: 0 0 auto; cursor: pointer; }
+tr[data-open-therapist] { cursor: pointer; }
+.work-days-tag { display: inline-block; width: fit-content; margin-top: 4px; padding: 2px 8px; border-radius: 999px; background: #e8f1fb; color: #1d4f86; font-size: .72rem; font-weight: 700; }
+#therapistWorkDays { margin-bottom: 14px; }

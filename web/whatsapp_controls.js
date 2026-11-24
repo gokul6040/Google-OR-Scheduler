@@ -170,12 +170,34 @@ window.therapyWhatsapp = (() => {
     operationsDate = operationsDate || options.date;
     const panel = document.createElement('section');
     panel.className = 'panel wa-panel';
-    panel.innerHTML = '<div class="panel-header"><div><h2 class="wa-title"><svg aria-hidden="true"><use href="#i-whatsapp"/></svg>WhatsApp replies & follow-ups</h2><p>Check parent replies and handle items that need attention.</p></div></div><div class="panel-body"><div class="wa-toolbar"><label>Appointment date<input type="date" class="wa-date"></label><button class="secondary-button compact-button" type="button" data-wa-refresh>Refresh</button></div><p class="wa-notice" role="status"></p><div class="wa-body">Loading replies…</div></div>';
+    panel.innerHTML = '<div class="panel-header"><div><h2 class="wa-title"><svg aria-hidden="true"><use href="#i-whatsapp"/></svg>WhatsApp replies & follow-ups</h2><p>Check parent replies and handle items that need attention.</p></div><div class="wa-school-switch" aria-live="polite"></div></div><div class="panel-body"><div class="wa-toolbar"><label>Appointment date<input type="date" class="wa-date"></label><button class="secondary-button compact-button" type="button" data-wa-refresh>Refresh</button></div><p class="wa-notice" role="status"></p><div class="wa-body">Loading replies…</div></div>';
     options.root.querySelector('#operations-panel-whatsapp').append(panel);
     const date = panel.querySelector('.wa-date');
     date.value = operationsDate;
     const notice = (message,error=false) => { const el = panel.querySelector('.wa-notice'); el.textContent = message; el.classList.toggle('wa-error',error); };
-    operationsController = controller(panel.querySelector('.wa-body'),options,data => operationsBody(data,options.patients),() => options.root.classList.contains('active'),() => date.value,notice);
+    const school = panel.querySelector('.wa-school-switch');
+    const paintSchool = data => {
+      const state = data.school_messaging;
+      if (!state) { school.innerHTML = ''; return; }
+      const count = `${state.children} school ${state.children === 1 ? 'child' : 'children'}`;
+      school.innerHTML = `<span class="soft-pill ${state.on ? 'wa-school-on' : 'wa-school-off'}">School messaging ${state.on ? 'ON' : 'OFF'} · ${count}</span><button type="button" class="secondary-button compact-button" data-wa-school="${state.on ? 'off' : 'on'}">${state.on ? 'Deactivate messaging for School' : 'Activate messaging for School'}</button>`;
+    };
+    school.addEventListener('click', async event => {
+      const button = event.target.closest('[data-wa-school]');
+      if (!button || button.disabled) return;
+      const on = button.dataset.waSchool === 'on';
+      const question = on
+        ? 'Turn WhatsApp messaging ON for children with (S) or School in their name? It starts from the next night plan.'
+        : 'Turn WhatsApp messaging OFF for children with (S) or School in their name? Their visits will go to Zoho as Scheduled without a message.';
+      if (!window.confirm(question)) return;
+      button.disabled = true;
+      try {
+        await post(options.api,'/api/school-messaging',{on});
+        notice(on ? 'School messaging is ON from the next night plan.' : 'School messaging is OFF.');
+        await operationsController.refresh(true);
+      } catch (error) { notice(error.message, true); button.disabled = false; }
+    });
+    operationsController = controller(panel.querySelector('.wa-body'),options,data => { paintSchool(data); return operationsBody(data,options.patients); },() => options.root.classList.contains('active'),() => date.value,notice);
     panel.querySelector('.wa-body').addEventListener('click', event => {
       const button = event.target.closest('[data-wa-reply-page], [data-wa-attention-page]');
       if (button && !button.disabled) {

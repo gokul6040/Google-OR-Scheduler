@@ -543,3 +543,71 @@ def test_held_plans_do_not_make_the_nightly_import_fail(monkeypatch, capsys):
     with pytest.raises(SystemExit) as stopped:
         cli.main()
     assert stopped.value.code == 1
+
+
+# --- User decision, 21 November 2026: Zoho therapy records with the same name are one therapy ---
+
+def test_duplicate_same_name_therapy_in_zoho_no_longer_stops_the_sync(flow, reports):
+    """Real case: new doctors were given a second "Group Therapy" record and the sync stopped."""
+    from database.models import Department
+    from services.patient_activation_service import activation_review
+
+    apply_snapshot(flow, reports, window=FIRST)
+    departments = count(flow, Department)
+    # A new doctor picks the duplicate "speech " record (another Zoho ID, same name);
+    # a new child's plan uses that duplicate with the new doctor.
+    reports["All_Consultants"].append({"ID": "201", "Name": "New fictional clinician", "Status": "Active",
+                                       "Branch": {"ID": "10", "Branch_Name": BRANCH},
+                                       "Consultations": [{"ID": "29", "Value": "speech "}]})
+    reports["All_Registrations"].append({"ID": "102", "Registration_Id": "FAKE-2", "Name2": "Second fictional child",
+                                         "Phone_Number": "919999999998", "Added_Time": "05/11/2026 08:00:00",
+                                         "Branch": {"ID": "10", "Branch_Name": BRANCH}})
+    reports[PLANS].append({"ID": "301", "Branch": {"ID": "10", "Branch_Name": BRANCH},
+                           "Name": {"ID": "102"}, "Status": "Draft", "Added_Time": "05/11/2026 09:00:00",
+                           "Schedule": [{"ID": "402", "Therapy": {"ID": "29", "Value": "speech "},
+                                         "Consultant": {"ID": "201"}, "Per_Week": "1", "No_Of_Week": "3"}]})
+    result = apply_snapshot(flow, reports, window=SECOND)
+    assert result["status"] == "COMPLETED" and not result["quarantined"]
+    assert result["therapy_merges"] == [{"name": "Speech", "records": 2}]
+    with flow.sessions() as session:
+        assert count(flow, Department) == departments  # No second "Speech" therapy was created.
+        speech = session.scalar(select(Department.id).where(Department.name == "Speech"))
+        newcomer = session.scalar(select(Therapist).where(Therapist.therapist_code == "ZC-201"))
+        assert newcomer.department_id == speech
+        child = session.scalar(select(Patient).where(Patient.patient_code == "FAKE-2"))
+        plan = session.scalar(select(TreatmentRequirement).where(TreatmentRequirement.patient_id == child.id))
+        assert (plan.department_id, plan.assigned_therapist_id) == (speech, newcomer.id)
+        assert child.active and activation_review(session, child)["canActivate"]
+        note = session.scalar(select(FlowInbox).where(FlowInbox.event_key.like("thanal-therapy-merge:%")))
+        assert note.reason == "Duplicate therapy in Zoho — treated as one" and not note.resolved
+        assert "2 “Speech” therapy records" in note.text and note.patient_code is None
+    # Thanal removes the extra record: the note closes by itself.
+    reports["All_Consultants"][1]["Consultations"] = [{"ID": "20", "Value": "Speech"}]
+    reports[PLANS][1]["Schedule"][0]["Therapy"] = {"ID": "20", "Value": "Speech"}
+    third = {"from": SECOND["to"], "to": "2026-11-10T00:00:00Z"}
+    assert apply_snapshot(flow, reports, window=third)["therapy_merges"] == []
+    with flow.sessions() as session:
+        assert session.scalar(select(FlowInbox.resolved).where(FlowInbox.event_key.like("thanal-therapy-merge:%"))) == 1
+
+
+def test_same_name_merge_keeps_the_linked_record_else_the_most_used():
+    from services.thanal_consultant_import import merge_same_name_therapies
+
+    group = lambda ident: {"ID": ident, "Value": "Group Therapy"}
+    source = {"All_Consultants": [{"ID": "1", "Consultations": [group("5")]},
+                                  {"ID": "2", "Consultations": [group("5"), {"ID": "6", "Value": "Speech"}]},
+                                  {"ID": "3", "Consultations": [{"ID": "3", "Value": " GROUP  therapy"}]}],
+              PLANS: [{"ID": "9", "Schedule": [{"Therapy": {"ID": "3", "Value": " GROUP  therapy"}}]}]}
+    original = deepcopy(source)
+    merged, merges = merge_same_name_therapies(source)
+    assert source == original  # The Zoho data itself is never changed.
+    assert merges == [{"name": "Group Therapy", "kept": "5", "merged": ["3"], "records": 2}]  # Most used.
+    assert merged["All_Consultants"][2]["Consultations"] == [group("5")]
+    assert merged[PLANS][0]["Schedule"][0]["Therapy"] == group("5")
+    assert merged["All_Consultants"][1]["Consultations"][1] == {"ID": "6", "Value": "Speech"}
+    # The record already linked to our Group Therapy is kept, even if fewer doctors use it.
+    linked, merges = merge_same_name_therapies(source, {"3"})
+    assert merges[0]["kept"] == "3" and linked["All_Consultants"][0]["Consultations"] == [
+        {"ID": "3", "Value": " GROUP  therapy"}]
+    # Both already linked to two different therapies here: not merged, so the existing stop applies.
+    assert merge_same_name_therapies(source, {"3", "5"}) == (source, [])

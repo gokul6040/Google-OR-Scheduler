@@ -24,9 +24,13 @@ POST_ROUTES = (
     r"/api/zoho/import",
     r"/api/zoho/export/(preview|prepare|ack|failures|finish|push)",
     r"/api/absences",
+    r"/api/patients/export",
     r"/api/patients/\d+/preferences",
     r"/api/patients/\d+/status",
+    r"/api/patients/\d+/schedule",
     r"/api/therapists/\d+/status",
+    r"/api/therapists/\d+/school-going",
+    r"/api/therapists/\d+/work-days",
     r"/api/therapists/shift",
     r"/api/shifts",
     r"/api/shifts/\d+/archive",
@@ -176,6 +180,59 @@ def run_assistant(request, instance, prefix: str) -> None:
         request.close_connection = adapter.close_connection
 
 
+def reserve_with_offer(adapter, instance, source_id: int | None) -> None:
+    """Save a staff addition; WhatsApp when asked, or automatically before the 11:00 send.
+
+    Before 11:00 the day before, every child staff add for tomorrow (replacement or empty
+    calendar slot) gets the 11:00 offer like the night plan's children (24 Nov 2026).
+    """
+    import web_app
+    from services.admin_reservation_service import EmptySlot
+    from services.therapy_schedule_template import staff_addition_auto_offer
+
+    body = adapter.read_json()
+    patient_id = body.get("patientId")
+    if type(patient_id) is not int or patient_id <= 0:
+        raise web_app.ApiError(400, "Choose a patient from the patient list")
+    for name in ("wholeVisit", "overrideWarnings"):
+        if name in body and type(body[name]) is not bool:
+            raise web_app.ApiError(400, f"{name} must be true or false")
+    opening = None
+    if source_id is None:
+        for name, label in (("therapistId", "doctor"), ("departmentId", "therapy"), ("locationId", "branch"),
+                            ("slot", "session time")):
+            if type(body.get(name)) is not int or body[name] < (0 if name == "slot" else 1):
+                raise web_app.ApiError(400, f"Choose a valid {label}")
+        if not isinstance(body.get("date"), str):
+            raise web_app.ApiError(400, "Choose a valid appointment date")
+        opening = EmptySlot(date=web_app.parse_date(body.get("date")), slot_index=body["slot"],
+                            therapist_id=body["therapistId"], department_id=body["departmentId"],
+                            location_id=body["locationId"])
+        target = opening.date
+    else:
+        with instance.flow.sessions() as session:
+            source = session.get(web_app.Appointment, source_id)
+            target = source.date if source is not None else None
+    auto = target is not None and staff_addition_auto_offer(instance.flow, target)
+    if body.get("mode") != "with_messaging" and not auto:
+        if source_id is None:
+            adapter.empty_slot_reservation(body, True)
+        else:
+            adapter.admin_reservation(source_id, body, save=True)
+        return
+    try:
+        result = instance.flow.reserve_with_message(
+            source_id, patient_id=patient_id, opening=opening,
+            request_id=body.get("requestId"), preview_token=body.get("previewToken"),
+            whole_visit=body.get("wholeVisit", True) if source_id is not None else False,
+            override_warnings=body.get("overrideWarnings", False),
+            fallback_without_message=auto and body.get("mode") != "with_messaging",
+        )
+    except ValueError as exc:
+        raise web_app.ApiError(409, str(exc)) from exc
+    adapter.send_json({**result, "autoOffer": auto})
+
+
 def dispatch_shared_api(request, instance, *, prefix: str = "/test") -> bool:
     """Allow local UI workflows with a request-scoped session and previews."""
     path = urlsplit(request.path).path.removeprefix(prefix)
@@ -265,27 +322,8 @@ def dispatch_shared_api(request, instance, *, prefix: str = "/test") -> bool:
                 adapter.send_json(result)
             elif request.command == "POST" and save:
                 save_daily_preview(adapter, instance, save[1])
-            elif request.command == "POST" and reservation:
-                body = adapter.read_json()
-                if body.get("mode") != "with_messaging":
-                    adapter.admin_reservation(int(reservation[1]), body, save=True)
-                else:
-                    patient_id = body.get("patientId")
-                    if type(patient_id) is not int or patient_id <= 0:
-                        raise web_app.ApiError(400, "Choose a patient from the patient list")
-                    for name in ("wholeVisit", "overrideWarnings"):
-                        if name in body and type(body[name]) is not bool:
-                            raise web_app.ApiError(400, f"{name} must be true or false")
-                    try:
-                        result = instance.flow.reserve_with_message(
-                            int(reservation[1]), patient_id=patient_id,
-                            request_id=body.get("requestId"), preview_token=body.get("previewToken"),
-                            whole_visit=body.get("wholeVisit", True),
-                            override_warnings=body.get("overrideWarnings", False),
-                        )
-                    except ValueError as exc:
-                        raise web_app.ApiError(409, str(exc)) from exc
-                    adapter.send_json(result)
+            elif request.command == "POST" and (reservation or path == "/api/calendar/reserve"):
+                reserve_with_offer(adapter, instance, int(reservation[1]) if reservation else None)
             elif request.command == "GET" and path == "/api/overview":
                 local_today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
                 adapter.send_json({**web_app.overview_payload(local_today), "planningMode": "day"})

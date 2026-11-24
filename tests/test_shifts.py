@@ -88,7 +88,7 @@ def test_centre_without_shifts_keeps_the_original_timetable(centre):
     assert timetable_for(problem, location.id) == DEFAULT_TIMETABLE
     assert available(problem, doctors["S1"].id) == set(range(10))
     overview = shifts_overview(session, location.id)
-    assert [item["name"] for item in overview["shifts"]] == ["Shift 1"] and overview["shifts"][0]["implicit"]
+    assert [item["name"] for item in overview["shifts"]] == ["Regular Shift"] and overview["shifts"][0]["implicit"]
     assert overview["shifts"][0]["doctors"] == 3
 
 
@@ -110,7 +110,7 @@ def test_iqraa_shifts_make_one_fifteen_session_day(centre):
     assert session_at("12:35") in s3 and session_at("09:00") not in s3
     assert len(s3) == 10
     names = [item["name"] for item in shifts_overview(session, location.id)["shifts"]]
-    assert names == ["Shift 1", "Shift 2", "Shift 3"]
+    assert names == ["Regular Shift", "Shift 2", "Shift 3"]
 
 
 def test_partial_overlap_is_a_warning_and_blocks_activation(centre):
@@ -185,7 +185,7 @@ def test_only_clinicians_who_arrive_later_need_a_shift_check(centre):
     session.commit()
     flags = calendar_shift_data(session, [*doctors.values(), newcomer])["therapistShifts"]
     assert [flags[doctor.id]["shiftNeedsCheck"] for doctor in doctors.values()] == [False, False, False]
-    assert flags[newcomer.id]["shiftNeedsCheck"] and flags[newcomer.id]["shiftName"] == "Shift 1"
+    assert flags[newcomer.id]["shiftNeedsCheck"] and flags[newcomer.id]["shiftName"] == "Regular Shift"
 
 
 def test_moving_doctors_lists_affected_bookings_and_keeps_them(centre):
@@ -224,10 +224,10 @@ def test_kept_booking_blocks_an_overlapping_new_time(centre):
     session.commit()
     late_start = rows(("session", "09:20", "10:00"))  # The only session left, so Monday must be skipped.
     with pytest.raises(ShiftActionError) as error:
-        save_shift(session, location_id=location.id, name="Shift 1", items=late_start, actor="t", edit_default=True)
+        save_shift(session, location_id=location.id, name="Regular Shift", items=late_start, actor="t", edit_default=True)
     assert error.value.affected[0]["clashesWith"] == ["09:20–10:00"]
     assert "overlap the new times" in str(error.value)
-    save_shift(session, location_id=location.id, name="Shift 1", items=late_start, actor="t", edit_default=True,
+    save_shift(session, location_id=location.id, name="Regular Shift", items=late_start, actor="t", edit_default=True,
                acknowledge_affected=True)
     patient_with(session, "DAILY", [(doctor, 6)])
     session.commit()
@@ -372,7 +372,7 @@ def test_deactivating_shift_1_asks_first_and_stops_scheduling_there(centre):
     session.add(other)
     session.commit()
     asked = deactivate(session, location_id=location.id)
-    assert asked.title == "Deactivate Shift 1?" and "won't be scheduled" in str(asked)
+    assert asked.title == "Deactivate Regular Shift?" and "won't be scheduled" in str(asked)
     problem = load_scheduling_problem(session, MONDAY)
     assert available(problem, doctors["S1"].id) == set()
     assert timetable_for(problem, other.id) == DEFAULT_TIMETABLE  # other centres keep 40 minutes
@@ -380,7 +380,7 @@ def test_deactivating_shift_1_asks_first_and_stops_scheduling_there(centre):
     overview = shifts_overview(session, location.id)
     # Shift 1 stays in the list as Inactive (kept, not used).
     assert [(item["name"], item["status"], item["standard"]) for item in overview["shifts"]] == [
-        ("Shift 1", "inactive", True)]
+        ("Regular Shift", "inactive", True)]
     assert overview["lengthLocked"] is False and overview["withoutShift"] == 3
 
 
@@ -427,22 +427,22 @@ def test_other_shifts_are_deleted_and_shift_1_can_be_reactivated(centre):
     deactivate(session, location_id=location.id)
     fifty = save_shift(session, location_id=location.id, name="Fifty", items=FIFTY, actor="t", activate=True)
     session.commit()
-    shift_1 = next(item for item in shifts_overview(session, location.id)["shifts"] if item["name"] == "Shift 1")
+    shift_1 = next(item for item in shifts_overview(session, location.id)["shifts"] if item["name"] == "Regular Shift")
     with pytest.raises(ShiftActionError, match="Reactivate it"):
-        save_shift(session, location_id=location.id, name="Shift 1", items=SHIFT_2, actor="t", shift_id=shift_1["id"])
+        save_shift(session, location_id=location.id, name="Regular Shift", items=SHIFT_2, actor="t", shift_id=shift_1["id"])
     draft = save_shift(session, location_id=location.id, name="Later", actor="t",
                        items=rows(("session", "14:00", "14:50")))
     session.commit()
     # Reactivating warns first: shifts of another length (Fifty, and the 50-minute draft) are deleted.
     with pytest.raises(ShiftActionError) as error:
         reactivate_shift(session, shift_1["id"], "t")
-    assert error.value.confirm and error.value.title == "Reactivate Shift 1?"
-    assert "will be deleted: Fifty, Later" in str(error.value) and "3 clinician(s) will work Shift 1" in str(error.value)
+    assert error.value.confirm and error.value.title == "Reactivate Regular Shift?"
+    assert "will be deleted: Fifty, Later" in str(error.value) and "3 clinician(s) will work Regular Shift" in str(error.value)
     result = reactivate_shift(session, shift_1["id"], "t", acknowledge_affected=True)
     session.commit()
     assert result["deleted"] == ["Fifty", "Later"] and draft["shift"]["id"] and fifty["shift"]["id"]
     overview = shifts_overview(session, location.id)
-    assert [(item["name"], item["status"]) for item in overview["shifts"]] == [("Shift 1", "active")]
+    assert [(item["name"], item["status"]) for item in overview["shifts"]] == [("Regular Shift", "active")]
     assert overview["sessionMinutes"] == 40 and overview["lengthLocked"] is True
     problem = load_scheduling_problem(session, MONDAY)
     assert available(problem, doctors["S1"].id) == set(range(10))
@@ -456,14 +456,14 @@ def test_reactivating_shift_1_keeps_shifts_of_the_same_length(centre):
     forty = save_shift(session, location_id=location.id, name="Forty late", actor="t", activate=True,
                        items=rows(("session", "12:35", "13:15"), ("session", "13:15", "13:55")))
     session.commit()
-    shift_1 = next(item for item in shifts_overview(session, location.id)["shifts"] if item["name"] == "Shift 1")
+    shift_1 = next(item for item in shifts_overview(session, location.id)["shifts"] if item["name"] == "Regular Shift")
     with pytest.raises(ShiftActionError) as error:
         reactivate_shift(session, shift_1["id"], "t")
     assert "Forty late stays in use" in str(error.value) and "deleted" not in str(error.value)
     reactivate_shift(session, shift_1["id"], "t", acknowledge_affected=True)
     session.commit()
     listed = {item["name"]: (item["status"], item["isDefault"]) for item in shifts_overview(session, location.id)["shifts"]}
-    assert listed == {"Shift 1": ("active", True), "Forty late": ("active", False)}
+    assert listed == {"Regular Shift": ("active", True), "Forty late": ("active", False)}
     # Clinicians who were on the 40-minute shift stay on it.
     problem = load_scheduling_problem(session, MONDAY)
     assert available(problem, doctors["S1"].id) == {session_at("12:35"), session_at("13:15")}
@@ -478,7 +478,7 @@ def test_reactivating_shift_1_is_blocked_by_overlapping_times(centre):
     save_shift(session, location_id=location.id, name="Custom", actor="t", activate=True,
                items=rows(("session", "09:20", "10:00")))
     session.commit()
-    shift_1 = next(item for item in shifts_overview(session, location.id)["shifts"] if item["name"] == "Shift 1")
+    shift_1 = next(item for item in shifts_overview(session, location.id)["shifts"] if item["name"] == "Regular Shift")
     # 9:20–10:00 partly overlaps Shift 1's 9:00–9:40: no confirmation is offered, even when acknowledged.
     with pytest.raises(ShiftActionError) as error:
         reactivate_shift(session, shift_1["id"], "t", acknowledge_affected=True)
@@ -486,7 +486,7 @@ def test_reactivating_shift_1_is_blocked_by_overlapping_times(centre):
     assert any("overlaps" in item and "(Custom)" in item for item in error.value.warnings)
     session.rollback()
     listed = {item["name"]: item["status"] for item in shifts_overview(session, location.id)["shifts"]}
-    assert listed == {"Shift 1": "inactive", "Custom": "active"}
+    assert listed == {"Regular Shift": "inactive", "Custom": "active"}
 
 
 def test_moving_a_visit_outside_the_doctors_shift_says_so(centre):
@@ -521,3 +521,20 @@ def test_clinical_team_flags_clinicians_with_no_shift(centre, monkeypatch):
                items=rows(("session", "09:00", "09:50")), acknowledge_affected=True)
     session.commit()
     assert no_shift() == [False, False, False]
+
+
+def test_default_shift_starts_as_regular_shift_and_staff_can_rename_it(centre):
+    """User decision (20 Nov 2026): the default shift is called "Regular Shift" and its name is editable."""
+    session, location, doctors = centre
+    default = shifts_overview(session, location.id)["shifts"][0]
+    assert (default["name"], default["isDefault"]) == ("Regular Shift", True)
+    save_shift(session, location_id=location.id, name="Day team", items=default["items"], actor="t", edit_default=True)
+    session.commit()
+    renamed = shifts_overview(session, location.id)["shifts"]
+    assert [(item["name"], item["isDefault"], item["doctors"]) for item in renamed] == [("Day team", True, 3)]
+    # Renaming changes nothing else: the same clinicians keep the same sessions.
+    assert available(load_scheduling_problem(session, MONDAY), doctors["S1"].id) == set(range(10))
+    two = save_shift(session, location_id=location.id, name="Shift 2", items=SHIFT_2, actor="t", activate=True)
+    with pytest.raises(ShiftActionError, match="already called"):
+        save_shift(session, location_id=location.id, name="shift 2", items=default["items"], actor="t", edit_default=True)
+    assert two["shift"]["name"] == "Shift 2"

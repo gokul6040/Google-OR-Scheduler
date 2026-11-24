@@ -51,6 +51,7 @@ from services.therapy_schedule_template import (
     prepare_template_job, queue_daily_reminders, schedule_initial_job,
     template_fields, uses_daily_template,
 )
+from services.school_messaging import is_school_name, school_messaging_on, school_summary
 
 from flow_test.models import FlowContactWindow, FlowInbox, FlowJob, FlowOffer, FlowOfferAppointment, FlowSetting
 from flow_test.performance_schema import SOURCE_VERSION_KEY, source_version_for
@@ -543,7 +544,12 @@ class FlowTest(Reliability):
         items = list(session.scalars(select(Appointment).where(Appointment.id.in_(ids))))
         if len(items) != len(ids) or FlowTest._snapshot(items) != offer.snapshot:
             raise ValueError("Offer refers to a changed appointment")
-        return sorted(items, key=lambda a: a.slot_index)
+        return FlowTest._clock_order(items)
+
+    @staticmethod
+    def _clock_order(items) -> list[Appointment]:
+        """Visits in the order the parent attends them: real start time, not slot number."""
+        return sorted(items, key=lambda a: (slot_def(a.slot_index).start_time, a.slot_index, a.id))
 
     @staticmethod
     def _session_deadline(session, recipient: str) -> float:
@@ -789,9 +795,18 @@ class FlowTest(Reliability):
             groups.setdefault((item.patient_id, item.bundle_id), []).append(item)
         quarantined_setting = session.get(FlowSetting, "zoho_quarantined_patients")
         quarantined = set(json.loads(quarantined_setting.value)) if quarantined_setting else set()
+        school_off = not school_messaging_on(session)
         for key in list(groups):
             patient_id, _ = key
-            code = session.get(Patient, patient_id).patient_code
+            patient = session.get(Patient, patient_id)
+            code = patient.patient_code
+            if school_off and code not in quarantined and is_school_name(patient.name):
+                # School children get no WhatsApp offer while their switch is off; the visit is
+                # saved as Scheduled now so the nightly push sends it to Zoho.
+                for item in groups.pop(key):
+                    item.status = AppointmentStatus.CONFIRMED
+                    self._audit(session, "school_no_message_scheduled", f"appointment:{item.id}")
+                continue
             if code in quarantined or ((self.live or not self.is_test) and code not in self.recipients):
                 if appointment_id is not None:
                     raise ValueError(f"Add a verified parent phone number for {code} before publishing this visit")
@@ -811,6 +826,7 @@ class FlowTest(Reliability):
                     if any(a.location_id in locations for a in groups[key]):
                         del groups[key]
         for (patient_id, _), items in groups.items():
+            items = self._clock_order(items)
             patient = session.get(Patient, patient_id)
             token = secrets.token_hex(10)
             recipient = self.recipients.get(patient.patient_code, f"preview:{patient.patient_code}")
@@ -824,17 +840,17 @@ class FlowTest(Reliability):
             session.add_all(FlowOfferAppointment(token=token, appointment_id=a.id) for a in items)
             details = "; ".join(
                 f"{session.get(Department, a.department_id).name} {slot_label(a.slot_index)}"
-                for a in sorted(items, key=lambda a: a.slot_index)
+                for a in items
             )
             therapy_names = list(dict.fromkeys(
                 session.get(Department, a.department_id).name
-                for a in sorted(items, key=lambda a: a.slot_index)
+                for a in items
             ))
             schedule = "\n".join(
                 f"{session.get(Department, a.department_id).name}: "
                 f"{slot_def(a.slot_index).start_time.strftime('%I:%M %p').lstrip('0')}–"
                 f"{slot_def(a.slot_index).end_time.strftime('%I:%M %p').lstrip('0')} IST"
-                for a in sorted(items, key=lambda a: a.slot_index)
+                for a in items
             )
             fields = {
                 "patient": f"TEST ONLY — {patient.name}" if self.is_test else patient.name,
@@ -845,17 +861,17 @@ class FlowTest(Reliability):
                 "compact_schedule": "\n".join(
                     f"{session.get(Department, a.department_id).name}: "
                     f"{slot_def(a.slot_index).start_time:%H:%M}–{slot_def(a.slot_index).end_time:%H:%M}"
-                    for a in sorted(items, key=lambda a: a.slot_index)),
+                    for a in items),
                 "date_display": target.strftime("%A, %d %B %Y"),
                 "centre": session.get(Location, items[0].location_id).name, "date": target.isoformat(),
-                "time": slot_label(min(a.slot_index for a in items)),
+                "time": slot_label(items[0].slot_index),
                 "visit_details": f"{'TEST ONLY | ' if self.is_test else ''}{target.isoformat()} IST | {details} | Ref {token}",
             }
             if uses_daily_template(self):
                 fields.update(template_fields(
                     (session.get(Department, a.department_id).name,
                      slot_def(a.slot_index).start_time, slot_def(a.slot_index).end_time)
-                    for a in sorted(items, key=lambda a: a.slot_index)
+                    for a in items
                 ))
             if self.message_mode == "session" and len(format_offer_message(fields)) > 1024:
                 raise ValueError(f"The WhatsApp offer for {patient.patient_code} is too long. Review therapy labels before publishing.")
@@ -877,28 +893,46 @@ class FlowTest(Reliability):
 
 
     def reserve_with_message(
-        self, source_id: int, *, patient_id: int, request_id: str,
+        self, source_id: int | None, *, patient_id: int, request_id: str,
         preview_token: str, whole_visit: bool = True, override_warnings: bool = False,
+        opening=None, fallback_without_message: bool = False,
     ) -> dict:
-        """Atomically reserve a replacement and queue its confirmation offer."""
+        """Atomically reserve a replacement (or an empty calendar slot) and queue its offer.
+
+        With ``fallback_without_message`` (automatic 11:00 offers for staff additions), a
+        child without a verified parent phone is confirmed without messaging instead of
+        failing; the result says why no message will go.
+        """
         with self.lock, self.sessions.begin() as session:
             # Serialize competing reservations of this opening across processes.
-            session.execute(select(Appointment).where(
-                Appointment.id == source_id,
-            ).with_for_update()).scalar_one_or_none()
+            if source_id is not None:
+                session.execute(select(Appointment).where(
+                    Appointment.id == source_id,
+                ).with_for_update()).scalar_one_or_none()
             retry = session.get(AdminBookingDecision, request_id) is not None
             result = reserve_admin_slot(
                 session, source_id=source_id, patient_id=patient_id,
                 request_id=request_id, preview_token=preview_token,
                 whole_visit=whole_visit, override_warnings=override_warnings,
-                mode="with_messaging", allow_pending_offer=True,
+                mode="with_messaging", allow_pending_offer=True, opening=opening,
                 admin_user=getattr(self, "admin_id", "flow_test_admin"),
             )
             ids = result["appointment_ids"]
             appointment = session.get(Appointment, ids[0])
+            note = None
             if not retry:
-                self._publish(session, appointment.date, appointment.id)
-                session.flush()
+                try:
+                    with session.begin_nested():
+                        self._publish(session, appointment.date, appointment.id)
+                        session.flush()
+                except ValueError as exc:
+                    if not fallback_without_message or "phone" not in str(exc):
+                        raise
+                    for item in session.scalars(select(Appointment).where(Appointment.id.in_(ids))):
+                        item.status = AppointmentStatus.CONFIRMED
+                        item.source = "admin_without_messaging"
+                    self._audit(session, "staff_addition_no_contact", f"appointment:{appointment.id}")
+                    note = "No verified parent phone number, so no WhatsApp will be sent. Call the parent."
             # A replay returns the original offer even after a reply or closure;
             # it must never resend it or turn a confirmed visit back into pending.
             tokens = set(session.scalars(select(FlowOfferAppointment.token).where(
@@ -907,7 +941,15 @@ class FlowTest(Reliability):
                 FlowOffer.created_at, FlowOffer.token)) if set(json.loads(o.appointment_ids)) == set(ids)),
                 None) if tokens else None
             if offer is None:
-                raise ValueError("The original booking has no offer. Review it in Operations.")
+                statuses = {item.status for item in session.scalars(select(Appointment).where(Appointment.id.in_(ids)))}
+                if statuses != {AppointmentStatus.CONFIRMED}:
+                    raise ValueError("The original booking has no offer. Review it in Operations.")
+                patient = session.get(Patient, appointment.patient_id)
+                if note is None and is_school_name(patient.name) and not school_messaging_on(session):
+                    note = "School child: confirmed without WhatsApp because school messaging is off."
+                return {**result, "offer_token": None, "offer_state": None, "status": "CONFIRMED",
+                        "message_note": note or "Confirmed without WhatsApp.",
+                        "mode": "live" if self.live else "preview"}
             return {**result, "offer_token": offer.token, "offer_state": offer.state,
                     "status": appointment.status.value,
                     "mode": "live" if self.live else "preview"}
@@ -1958,6 +2000,7 @@ class FlowTest(Reliability):
                          for j in session.scalars(select(FlowJob).where(
                              FlowJob.kind != "PLANNING").order_by(FlowJob.id.desc()).limit(100))],
                 "sending_paused": bool(session.get(FlowSetting, PAUSE_KEY)),
+                "school_messaging": school_summary(session),
                 "unsubscribed": [{"phone": f"••••{number[-4:]}", "patients": entry.get("patients", []),
                                   "since": entry.get("since")}
                                  for number, entry in sorted(self.unsubscribed_numbers(session).items())],

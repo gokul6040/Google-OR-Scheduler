@@ -2,7 +2,7 @@
 
 Run as ``python -m main_workflow.daily_plan`` from the 02:00 IST job. Saving queues
 tomorrow's offers exactly like the staff Save button; the worker sends them from
-09:00 IST only in timed-template mode, so live messaging without it is refused.
+11:00 IST only in timed-template mode, so live messaging without it is refused.
 Sunday is closed, so the Saturday-night run (planning Sunday) does nothing.
 A run that already saved tomorrow does nothing; a failed check saves nothing and
 leaves a staff alert.
@@ -41,7 +41,7 @@ def plan_and_save(flow: Any, target: date, *, settings=None, attempts: int = 2) 
         raise ValueError("The night plan only saves tomorrow (Asia/Kolkata)")
     if flow.live and not scheduled_template_enabled(flow):
         raise ValueError("Live messaging is on without timed templates; saving now would send "
-                         "offers immediately instead of at 09:00. Nothing was saved.")
+                         "offers immediately instead of at 11:00. Nothing was saved.")
     previous = already_saved(flow, target)
     if previous:
         return {"status": "ALREADY_SAVED", **previous}
@@ -82,7 +82,7 @@ def main() -> None:
     def refuse(*_args, **_kwargs):
         raise RuntimeError("The night plan never sends messages")
 
-    flow.send = refuse  # Offers are only queued; the worker sends them at 09:00 IST.
+    flow.send = refuse  # Offers are only queued; the worker sends them at 11:00 IST.
     target = flow.next_offer_date()
     try:
         if args.check:
@@ -96,7 +96,7 @@ def main() -> None:
     except ValueError as exc:
         with flow.lock, flow.sessions.begin() as session:
             flow._job_warning(session, _alert_key(target), "Night plan failed — nothing saved",
-                              f"{target.isoformat()}: {exc} Generate and save tomorrow's plan in the app before 09:00.")
+                              f"{target.isoformat()}: {exc} Generate and save tomorrow's plan in the app before 11:00.")
         print(f"Night plan stopped for {target.isoformat()}: {exc}")
         raise SystemExit(1) from None
 

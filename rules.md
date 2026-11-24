@@ -1,5 +1,214 @@
 # Therapy Scheduler Rules
 
+## School children are scheduled only while "Add in schedule" is ticked — 24 November 2026
+
+User decision (24 Nov 2026): "for all people (S) and School children, we should implement a tick
+box (Add in schedule?) ... only applicable to ppl having (S) and School in their names ... if the
+tick is not there, they wont be scheduled ... By default all (S) and School - should have it
+ticked ... if new data also comes at everyday sync ... for those also these should be applied ...
+whatsapp remains off". Answers given the same day: the plan shows "Not in schedule!"; adding by
+hand: "Allow with a warning"; visits already booked: "Keep them like that, only from next run".
+
+- **Implemented — the setting.** Only children whose name has "(S)" or the word "School" (the
+  same match as the WhatsApp school switch) show an "Add in schedule" tick box in their panel,
+  below "Mark inactive" and above "Plan". It is ticked by default. Only unticked children are
+  stored (one workflow setting, `school_children_not_in_schedule`), so school children who arrive
+  in a later Zoho sync start ticked and the sync never changes a choice. Each change is audited
+  (`school_child_schedule_on` / `school_child_schedule_off`, entity `patient:<id>`). If a child's
+  name stops being a school name, the untick no longer applies.
+- **Implemented — planning.** An unticked school child asks for no sessions in any new plan
+  (night plan, staff generation, replacement suggestions). Ticked school children are planned as
+  normal. Visits already booked stay as they are; the change applies from the next plan.
+- **Implemented — display.** An unticked child's therapies show "Not in schedule" instead of a
+  session count, with no "behind" warning, and "visits per week" is 0. The planner lists them
+  under "Left out on purpose" with the reason "School child not in schedule".
+- **Implemented — adding by hand.** Staff can still book an unticked child; the reservation shows
+  `SCHOOL_CHILD_NOT_IN_SCHEDULE` ("This school child is not in the schedule ("Add in schedule" is
+  unticked). Add anyway?") and needs "Reserve anyway".
+- WhatsApp for school children is unchanged: it stays off under the separate school switch.
+- Tests: `tests/test_school_children_schedule.py` (default ticked and audit, legacy database,
+  ticked child planned, unticked child left out while others are planned, new school child starts
+  ticked, renamed child, booked visits kept, routes and plan payload, planner "left out" list,
+  manual booking warning and override).
+
+## Clinicians are booked only on their working days — 24 November 2026
+
+User decision (24 Nov 2026): "add - available days mon through sat ... by default, all mon - sat
+should be ticked for all the therapist ... for ANSHIDHA BALKEE, tick only mon, wed, sat ... this
+anshidha shouldnt be scheduled on any other day ... based on the available days only it should
+scheduled". The two open points were settled by the plan the user approved ("OK start !"): staff
+may still add a visit by hand on a day off after a warning; visits already booked on a day that is
+later unticked stay for staff review (nothing is cancelled automatically).
+
+- **Implemented — the setting.** The clinician panel (Clinical team → click a clinician) has
+  "Working days" Mon–Sat tick boxes, all ticked by default. Part-week clinicians show a days tag
+  (for example "Mon · Wed · Sat") in the list, and the Filters panel has a "Working days" filter
+  (All / Part week / Full week). Each change is audited (`therapist_work_days_changed`, entity
+  `therapist:<id>`). Stored as one workflow setting (`therapist_work_days`, only part-week
+  clinicians listed), so the Zoho sync never changes it and no database column is added. At least
+  one day must stay ticked.
+- **Implemented — planning.** New plans (night plan, staff generation, replacement suggestions)
+  book a clinician only on ticked weekdays; the planner uses each date's weekday. A child whose
+  visit joins that clinician with another therapy can only have that joint visit on those days.
+- **Implemented — saved visits.** Visits already saved on a day that is later unticked stay valid
+  and on the calendar for staff review; they never block planning of the rest of the week.
+- **Implemented — adding by hand.** Booking a clinician on a day off shows the warning
+  `THERAPIST_DAY_OFF` ("This doctor does not work on Tuesdays …") and needs "Reserve anyway".
+- Tests: `tests/test_therapist_work_days.py` (default full week, validation and audit, planner
+  never books an unticked day, availability lists only working weekdays, kept off-day visits do
+  not block planning, routes and payload, manual booking warning and override).
+
+## School-going clinicians are not scheduled — 24 November 2026
+
+User decision (24 Nov 2026): "we add an option for all clinicians ... a window could pop out in
+the right ... name an option as School Going, by default all should be unchecked ... for all the
+ppl who are school going ... those dr's shouldnt be taken into scheduling". Answers given the same
+day: skip only that doctor's therapy, the child's other therapies are still planned (a); start
+from the next night plan, leave the saved day as it is (a); show a label instead of a count (a);
+staff adding a visit by hand with such a doctor: "Allow with a warning".
+
+- **Implemented — the setting.** Clicking a clinician on the Clinical team page opens a panel on
+  the right with a "School going" tick box, unticked by default. Ticked clinicians show a
+  "School going" tag in the list, and the list's Filters panel has a "School going" filter
+  (All / School going / Not school going). Each change is audited (`therapist_school_going_on` /
+  `therapist_school_going_off`, entity `therapist:<id>`). The setting is ours: it is stored as one
+  workflow setting (`school_going_therapists`), so the Zoho sync never changes it and no database
+  column is added.
+- **Implemented — planning.** A therapy whose assigned clinician is school-going asks for no
+  sessions in any new plan (night plan, staff generation, replacement suggestions). The child's
+  other therapies are planned on their own, even when they would normally join it back to back.
+  Unticking the box plans the clinician again from the next plan. Visits already saved stay.
+- **Implemented — display.** In the child's plan the therapy shows "School-going doctor (not
+  scheduled here)" instead of a session count, and "visits per week" ignores it. The planner's
+  results list these therapies under "Left out on purpose" with the reason "Doctor is
+  school-going"; they are never counted as unplaced or missed sessions.
+- **Implemented — adding by hand.** Staff can still add a visit with a school-going clinician;
+  the reservation shows the warning `THERAPIST_SCHOOL_GOING` and needs "Reserve anyway".
+- Tests: `tests/test_school_going_doctors.py` (setting and audit, Zoho-independent storage,
+  planner skips only that therapy and still plans the rest, untick restores it, saved visits
+  stay, plan label and payloads, manual booking warning and override, route validation).
+
+## Children staff add before 11:00 get the 11:00 WhatsApp — 24 November 2026
+
+User decision (24 Nov 2026): "AT 11 AM WHAT ALL PEOPLE ARE THERE, THEY SHOULD BE SENT - IF
+CANCELLED AND CHANGED ALL THAT NEW PPL SHOULD GET MSG". After 11:00: "they should click that
+'Send offer & wait for confirmation' button". Planning is one day ahead, so this is about tomorrow.
+
+- **Implemented — before 11:00.** Until 11:00 IST on the day before the visit, any child staff
+  add for tomorrow — in place of a cancelled child or into an empty calendar slot — gets a
+  WhatsApp offer automatically, whichever button is used. The offer joins the 11:00 send,
+  waits for the parent's reply and follows the same reminder, 23:00 and push rules. The
+  drawer shows one button, "Add & send WhatsApp at 11 AM". A cancelled child's offer is
+  closed by the cancellation and never sent.
+- **Implemented — after 11:00.** Staff choose: "Confirm without messaging", or "Send offer &
+  wait for confirmation", which sends the offer straight away. The send button now works for
+  empty calendar slots too (previously replacements only).
+- **Implemented — exceptions.** A school child while school messaging is off, or a child
+  without a verified parent phone (before 11:00), is confirmed without WhatsApp; the drawer
+  says why ("Call the parent" for a missing phone).
+- Tests: `tests/test_staff_addition_offers.py` (replacement and empty slot before 11:00 get the
+  offer, retry never duplicates it; after 11:00 the staff choice stands; send button works for
+  empty slots; no-phone and school children confirmed with a note).
+
+## WhatsApp switch for school children — 23 November 2026
+
+User decision (23 Nov 2026): a switch beside "WhatsApp replies & follow-ups" turns
+messaging on or off "ONLY FOR PPPL HAVING (S) or School in their name". Answers given the
+same day: school visits still go to Zoho as Scheduled; match "(S)" or the separate word
+"School"; the switch starts OFF; turning it back on applies from the next night plan.
+
+- **Implemented — who is a school child.** A child whose name contains "(S)" (spaces
+  inside the brackets allowed) or the separate word "School"; capitals never matter.
+  "Schoolar" or a plain "S" does not count. New or renamed children follow the switch
+  automatically; there is no per-child list.
+- **Implemented — switch OFF (the default).** When offers are saved (night plan or staff
+  publish), school children get no WhatsApp offer and no reminder; their visits are saved
+  as **Confirmed** straight away (audit `school_no_message_scheduled`), so the 23:00 push
+  sends them to Zoho as **Scheduled**. Other children are unaffected.
+- **Implemented — switch ON.** School children are messaged like everyone else. Visits
+  already saved while it was off keep their Confirmed status; nothing is sent for them, so
+  the change applies from the next saved plan.
+- **Implemented — the button.** The WhatsApp page header shows "School messaging ON/OFF ·
+  N school children" and one button: "Deactivate messaging for School" when on, "Activate
+  messaging for School" when off, with a confirmation. Each change is audited
+  (`school_messaging_on` / `school_messaging_off`, who and when). Route:
+  `POST /api/school-messaging {"on": true|false}` (staff only).
+- Tests: `tests/test_school_messaging.py` (name matching; starts off and is audited; school
+  child skipped and pushed as Scheduled while off; messaged when on; new school children
+  follow the switch; route needs staff access and rejects bad input).
+
+## WhatsApp offers go out at 11:00 — 23 November 2026
+
+User decision (23 Nov 2026): "update the timing to 11 am instead of 9 am".
+
+- **Implemented — 11:00 send time.** When timed sending is on, the night plan's
+  WhatsApp offers are held until **11:00 IST** on the day before the visit (was 09:00);
+  an offer for a later day waits until 11:00 on its own day before. The reminder rule
+  is unchanged: one reminder from 14:00 (offers sent 11:00 are reminded at 14:00).
+  Nothing else changes; WhatsApp sending itself stays off until go-live.
+- Tests: `tests/test_therapy_schedule_template.py` (night-plan offer held until
+  11:00 IST the day before; a saved offer waits until 11:00; 11:00 offer reminded
+  at 14:00).
+
+## WhatsApp visits listed in clock order — 23 November 2026
+
+Background: a WhatsApp test on real data (25 Nov visits) found 3 of 118 messages where
+a 12:35 pm shift session was listed after the afternoon ones. Shift sessions at new
+times get a large session number, and the message was sorted by that number. User
+decision (23 Nov 2026): fix it.
+
+- **Implemented — clock order.** A parent's WhatsApp offer (and its reminder, which
+  repeats the same details) lists the child's visits for the day by real start time,
+  earliest first, whatever their session number. The "time" shown for the offer is the
+  earliest visit. Replies, confirmations and releases are unchanged.
+- Tests: `tests/test_multi_centre_e2e.py` (a 12:35 pm shift session is listed before
+  a built-in 3:30 pm session; every queued offer across four centres lists its times in
+  clock order).
+
+## Same-name therapies in Zoho are one therapy — 21 November 2026
+
+Background: on 19 Nov 2026 three new Zoho consultants were given a second "Group
+Therapy" record (another Zoho ID with the same name). The nightly sync found two
+therapies called "Group Therapy" and, by design, stopped ("Consultant source identities
+are ambiguous") on 20 and 21 Nov, so no Zoho changes came in. User decision (21 Nov
+2026): every "Group Therapy" is our Group Therapy, so this never stops the sync again.
+
+- **Implemented — merging same-name therapies.** Before any check, the Zoho sync treats
+  therapy records with the same name (ignoring capitals and extra spaces) as one therapy,
+  for **any** therapy name. Every duplicate, in the doctors' Consultations and in the
+  children's plans, is replaced by the record already linked to our therapy; if none is
+  linked yet, the one most doctors use, else the oldest. Doctors and plans using any of
+  the duplicates are imported and scheduled normally; no second therapy is created. The
+  same applies to the stand-alone consultant import. The Zoho data itself is never changed.
+- **Staff note.** One Operations note per duplicated name: "Duplicate therapy in Zoho —
+  treated as one" ("Zoho has 2 “Group Therapy” therapy records…"), so Thanal can remove
+  the extra record when convenient. It never blocks anything and closes by itself once
+  the duplicate is gone. The sync result lists the merges (`therapy_merges`).
+- **Still stops (unchanged):** two same-name records that are already linked here to two
+  *different* therapies (merging would join two existing therapies; cannot happen with
+  today's data), and duplicate **centre (branch)** names.
+- Tests: `tests/test_thanal_daily_sync.py` (duplicate Group-Therapy-style record on a new
+  doctor and a new child's plan: sync completes, no extra therapy, child active and
+  schedulable, note shown then closed; kept record = linked one, else most used; two
+  linked records not merged; Zoho data not changed).
+
+## Patients page Excel export — 20 November 2026
+
+User decision (20 Nov 2026): "If I do a lot of filtering, and get a list … I just click
+export, and I get an Excel file."
+
+- **Implemented — Export to Excel (Patients page).** The button downloads exactly the
+  patients the search, Status and Centre filters list, every page included, in the
+  same order. One row per child: Patient ID, name, centre, Active/Inactive, therapies
+  with their doctor and sessions per week, total sessions per week, preferred day and
+  time, and next booked visit. **Phone numbers are never included.** The file is built
+  in memory and sent straight to the browser (e.g. `patients_active_2026-11-20.xlsx`);
+  nothing is stored on the server. Each export is recorded in the audit log with who
+  exported and how many rows, never the names. Signed-in staff only (doctor accounts
+  cannot reach it).
+- Tests: `tests/test_main_root_workflow.py` (filtered rows only, no phone column,
+  audit row, empty or invalid list refused, wrong key refused, safe file name).
+
 ## Clinician shifts — 18 November 2026
 
 User decisions (17–18 Nov 2026): centres can run several therapist shifts (IQRAA:
@@ -28,6 +237,13 @@ session for others; the working day is 7:00 AM – 9:00 PM.
   assignment work it. When a centre gets its first extra shift, its current
   clinicians are recorded on Shift 1, so only clinicians who arrive later (e.g. from
   the Zoho sync) show **Check shift**.
+- **Implemented — default shift name, 20 Nov 2026.** User decision: the default shift
+  ("Shift 1" in the notes below) is now called **Regular Shift**, and its name can be
+  edited like any other shift's (names stay unique within a centre). Renaming changes
+  nothing else. A centre whose default shift was already saved as "Shift 1" keeps that
+  name until staff rename it on the Shifts screen. In the shift editor, **Save** (or
+  Save draft / Save and use, or Reactivate) sits at the top beside Deactivate shift or
+  Delete shift; error messages show at the top too.
 - **Implemented — deactivating shifts and the session length, 18 Nov 2026.** User
   decision: every centre starts on 40-minute Shift 1 (IQRAA keeps it); any shift,
   including Shift 1, can be deactivated after an "are you sure" warning. The
@@ -142,7 +358,7 @@ session for others; the working day is 7:00 AM – 9:00 PM.
   kept bookings, clock-time room use, off-shift manual booking, off-shift
   replacement, booked time kept on calendar, break to lunch, deactivating Shift 1,
   first session sets the length, default deactivated last, Shift 1 kept and reactivated with a warning, other shifts deleted, same-length shifts kept, reactivation blocked by overlapping times, Clinical team No shift flag, move outside the
-  doctor's shift explained),
+  doctor's shift explained, default shift called Regular Shift and renamable),
   `tests/test_thanal_export.py` (held rows, new Zoho slot without loaded shift
   times, missing Zoho time), `tests/test_web_app.py` (calendar data),
   `tests/test_multi_centre_e2e.py` (night plan across four centres with 40-, 50- and
@@ -437,7 +653,7 @@ Every day's work prepares **tomorrow** (Asia/Kolkata). Times are IST.
 |---|---|---|
 | 00:00 | Import Zoho (existing `thanaljob`) | `main_workflow.sync --apply` |
 | 02:00 | Plan tomorrow, check it and save it; offers are only queued | `main_workflow.daily_plan` |
-| 09:00 | Worker sends the queued offers (timed templates) | existing worker |
+| 11:00 | Worker sends the queued offers (timed templates; 09:00 until 23 Nov 2026) | existing worker |
 | 14:00 | One reminder to parents who have not replied (16:00 / +1 h for later sends) | existing worker |
 | 23:00 | Finalise unanswered sent offers as accepted (R-31) and push tomorrow to Zoho | `main_workflow.push --day tomorrow --apply` |
 | 07:00 | Re-push today's late changes (e.g. a late No becomes Cancelled) | `main_workflow.push --day today --apply` |
@@ -450,7 +666,7 @@ Every day's work prepares **tomorrow** (Asia/Kolkata). Times are IST.
   out at 02:00. The job never sends a message.
 - **Weekend:** Sunday is closed. The Saturday-night plan and the Saturday 23:00 /
   Sunday 07:00 pushes do nothing. Sunday's 02:00 run plans Monday, so Monday's
-  parents are messaged on Sunday from 09:00.
+  parents are messaged on Sunday from 11:00.
 - **Unanswered at 23:00:** sent offers without a reply count as accepted and are
   pushed as Scheduled (existing R-31 rule; unsubscribed or undelivered ones stay for
   staff).
@@ -878,7 +1094,7 @@ validation before activation.
   before enabling it. Switching an old queued offer to a different template
   profile is blocked rather than guessing missing parameters.
 - When timed sending is explicitly enabled, offers saved for tomorrow are held
-  until 09:00 IST on the preceding day. The worker queues at most one reminder
+  until 11:00 IST on the preceding day. The worker queues at most one reminder
   per offer from 14:00 IST, before the existing reply deadline (late offers: 16:00
   or one hour after sending; see "Reminder time" above). Sunday targets
   are skipped; Sunday processing can prepare Monday offers. Missed worker ticks

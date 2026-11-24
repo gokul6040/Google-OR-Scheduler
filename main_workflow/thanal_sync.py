@@ -15,7 +15,8 @@ from database.repository import _plan_end_date
 from flow_test.models import FlowJob, FlowOffer, FlowSetting
 from flow_test.performance_schema import SOURCE_VERSION_KEY, source_version_for
 from flow_test.zoho_import import CHECKPOINT_KEY, SOURCE_TIMEZONES, TIMEZONE_KEY, checkpoint_time, put_setting
-from services.thanal_consultant_import import MAP_KEY, prepare_consultants, sync_consultants
+from services.thanal_consultant_import import (MAP_KEY, bound_therapy_ids, merge_same_name_therapies,
+                                               prepare_consultants, sync_consultants, therapy_name_key)
 from services.thanal_registration_reader import prepare_registrations
 from services.thanal_source_reader import prescription, _lookup, _text
 from main_workflow.config import WorkflowConfig
@@ -66,10 +67,15 @@ def enabled(config: WorkflowConfig) -> bool:
             and config.consultant_report == "All_Consultants")
 
 
-def prepare_snapshot(reports: dict) -> dict:
-    """Validate latest scoped plans; unrelated phone errors never quarantine demand."""
+def prepare_snapshot(reports: dict, bound_therapies: set[str] | None = None) -> dict:
+    """Validate latest scoped plans; unrelated phone errors never quarantine demand.
+
+    Zoho therapy records with the same name are merged first (user decision, 21 Nov 2026),
+    keeping the record already linked here (``bound_therapies``) when there is one.
+    """
     if set(reports) != {PLANS, "All_Registrations", "All_Consultants"}:
         raise ValueError("Thanal sync requires all three complete structured reports")
+    reports, therapy_merges = merge_same_name_therapies(reports, bound_therapies or set())
     if not isinstance(reports[PLANS], list) or any(not isinstance(r, dict) for r in reports[PLANS]):
         raise ValueError("Plan report must contain a list of records")
     registrations = prepare_registrations(reports["All_Registrations"])
@@ -149,7 +155,9 @@ def prepare_snapshot(reports: dict) -> dict:
             reason = str(exc) if isinstance(exc, ValueError) else "malformed_therapy_row"
             issues.append({"plan_id": str(row["ID"]), "code": reg["code"], "reason": reason})
     return {"registrations": registrations, "consultants": consultants, "patients": patients,
-            "issues": issues, "summary": {"registrations": len(regs), "consultants": len(doctors),
+            "issues": issues, "therapyMerges": therapy_merges,
+            "summary": {"registrations": len(regs), "consultants": len(doctors),
+                "therapy_merges": [{"name": m["name"], "records": m["records"]} for m in therapy_merges],
                 "downloaded_plans": len(seen), "patients": len(patients),
                 "requirements": sum(len(p["therapies"]) for p in patients),
                 "weekly_sessions": sum(t["sessions_per_week"] for p in patients for t in p["therapies"]),
@@ -163,7 +171,14 @@ def apply_snapshot(flow: Any, reports: dict, *, window: dict) -> dict:
     """Atomically update masters, courses, contacts and checkpoint under the workflow locks."""
     if flow.is_test or flow.source_name != "thanal/eic":
         raise ValueError("Structured import requires the Thanal main workflow")
-    data = prepare_snapshot(reports)
+    # Same-name Zoho therapies are one therapy: keep the record already linked here, and use the
+    # merged reports everywhere below (consultants, plans and the activation review).
+    with flow.sessions() as session:
+        bound = bound_therapy_ids(session)
+    reports, therapy_merges = merge_same_name_therapies(reports, bound)
+    data = prepare_snapshot(reports, bound)
+    data["therapyMerges"] = therapy_merges
+    data["summary"]["therapy_merges"] = [{"name": m["name"], "records": m["records"]} for m in therapy_merges]
     if not isinstance(window, dict) or set(window) != {"from", "to"}:
         raise ValueError("Supply the complete sync window")
     until = checkpoint_time(window["to"])
@@ -310,8 +325,20 @@ def apply_snapshot(flow: Any, reports: dict, *, window: dict) -> dict:
             else:
                 flow._job_warning(session, key, "Therapy plan needs source correction",
                                   "Correct the latest source plan: " + issue["reason"], issue["code"])
+        # One staff note per duplicated therapy name; it never blocks anything.
+        from flow_test.models import FlowInbox
+        merged_keys = set()
+        for merge in data["therapyMerges"]:
+            key = "thanal-therapy-merge:" + hashlib.sha256(therapy_name_key(merge["name"]).encode()).hexdigest()
+            merged_keys.add(key)
+            flow._job_warning(session, key, "Duplicate therapy in Zoho — treated as one",
+                              f"Zoho has {merge['records']} “{merge['name']}” therapy records. The scheduler treats "
+                              "them as one therapy, so doctors and plans using any of them are scheduled normally. "
+                              "Thanal can remove the extra record in Zoho when convenient; nothing is blocked.")
+        for note in session.scalars(select(FlowInbox).where(FlowInbox.event_key.like("thanal-therapy-merge:%"))):
+            if note.event_key not in merged_keys:
+                note.resolved = 1  # Thanal removed the duplicate.
         for code in imported:
-            from flow_test.models import FlowInbox
             for warning in session.scalars(select(FlowInbox).where(
                     FlowInbox.patient_code == code, FlowInbox.event_key.like("thanal-plan:%"))):
                 warning.resolved = 1

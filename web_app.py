@@ -242,9 +242,20 @@ def preference_labels(days: list[int], times: list[str]) -> tuple[str, str]:
 
 
 def visits_per_week(session, patient_id: int) -> int:
-    """A child comes in as often as their most frequent active therapy (others join those visits)."""
-    return int(session.scalar(select(func.max(TreatmentRequirement.sessions_per_week)).where(
-        TreatmentRequirement.patient_id == patient_id, TreatmentRequirement.active.is_(True))) or 0)
+    """A child comes in as often as their most frequent active therapy (others join those visits).
+
+    Therapies with a school-going clinician are not planned here, so they do not add visits.
+    """
+    from services.school_going_doctors import school_going_ids
+    from services.school_children_schedule import not_in_schedule_ids
+    if patient_id in not_in_schedule_ids(session):
+        return 0  # School child with "Add in schedule" unticked: not planned.
+    excluded = school_going_ids(session)
+    query = select(func.max(TreatmentRequirement.sessions_per_week)).where(
+        TreatmentRequirement.patient_id == patient_id, TreatmentRequirement.active.is_(True))
+    if excluded:
+        query = query.where(TreatmentRequirement.assigned_therapist_id.notin_(excluded))
+    return int(session.scalar(query) or 0)
 PREVIEWS: dict[str, dict[str, Any]] = {}
 WORKSPACE_CONTEXT: ContextVar[dict | None] = ContextVar("workspace_context", default=None)
 
@@ -285,6 +296,8 @@ UNMET_REASON_LABELS = {
     "PAST_PLANNING_DATE": "No remaining working day is available in this week",
     "SOLVER_SEARCH_LIMIT": "A valid opening remained when the search time ended",
     "STRICT_INFEASIBLE": "Not every request can fit without breaking a rule",
+    "THERAPIST_SCHOOL_GOING": "Doctor is school-going",
+    "SCHOOL_CHILD_NOT_IN_SCHEDULE": "School child not in schedule",
 }
 
 
@@ -1426,6 +1439,39 @@ def serialize_preview(
         }
         departments = {item.id: item.name for item in session.scalars(select(Department))}
         locations = {item.id: item.name for item in session.scalars(select(Location))}
+        # Therapies left out on purpose (school-going clinicians): listed with their reason,
+        # never counted as unplaced demand.
+        from services.school_going_doctors import school_going_ids
+        school_going_ids_now = school_going_ids(session)
+        left_out = list(session.execute(
+            select(TreatmentRequirement.patient_id, TreatmentRequirement.department_id,
+                   TreatmentRequirement.assigned_therapist_id, TreatmentRequirement.sessions_per_week)
+            .join(Patient, Patient.id == TreatmentRequirement.patient_id)
+            .where(TreatmentRequirement.active.is_(True), Patient.active.is_(True),
+                   TreatmentRequirement.assigned_therapist_id.in_(school_going_ids_now))
+            .order_by(TreatmentRequirement.patient_id, TreatmentRequirement.sequence_order)
+        )) if school_going_ids_now else []
+        # School children staff unticked ("Add in schedule"): every therapy is left out on purpose.
+        from services.school_children_schedule import not_in_schedule_ids
+        unticked_children = not_in_schedule_ids(session)
+        unticked_rows = list(session.execute(
+            select(TreatmentRequirement.patient_id, TreatmentRequirement.department_id,
+                   TreatmentRequirement.assigned_therapist_id, TreatmentRequirement.sessions_per_week)
+            .join(Patient, Patient.id == TreatmentRequirement.patient_id)
+            .where(TreatmentRequirement.active.is_(True), Patient.active.is_(True),
+                   TreatmentRequirement.patient_id.in_(unticked_children))
+            .order_by(TreatmentRequirement.patient_id, TreatmentRequirement.sequence_order)
+        )) if unticked_children else []
+    school_going = [{
+        "patientCode": patients.get(patient_id, (str(patient_id), ""))[0],
+        "therapy": departments.get(department_id, str(department_id)),
+        "therapist": therapists.get(therapist_id, ("", str(therapist_id)))[1],
+        "sessionsPerWeek": weekly,
+        "reason": reason,
+        "reasonLabel": UNMET_REASON_LABELS[reason],
+    } for reason, rows in (("SCHOOL_CHILD_NOT_IN_SCHEDULE", unticked_rows), ("THERAPIST_SCHOOL_GOING", [
+        row for row in left_out if row[0] not in unticked_children]))
+        for patient_id, department_id, therapist_id, weekly in rows]
     appointments = []
     for item in result.appointments:
         patient_code, patient_name = patients.get(item.patient_id, (str(item.patient_id), str(item.patient_id)))
@@ -1475,6 +1521,7 @@ def serialize_preview(
         "statistics": result.statistics,
         "appointments": appointments,
         "unmet": unmet,
+        "schoolGoing": school_going,
         "canSave": result.status in ("OPTIMAL", "FEASIBLE") and not any(result.validation.values()),
     }
 
@@ -1673,6 +1720,9 @@ def serialize_patient_preferences(session, patient: Patient) -> dict[str, Any]:
     )))
     preferred_days, preferred_times = summarize_preference(patient, availability)
     progress = {item["requirementId"]: item for item in course_progress(session, [patient.id]).get(patient.id, [])}
+    from services.school_going_doctors import school_going_ids
+    from services.school_children_schedule import schedule_state
+    school_going = school_going_ids(session)
     plan = [{
         "therapy": therapy,
         "clinician": clinician,
@@ -1681,9 +1731,11 @@ def serialize_patient_preferences(session, patient: Patient) -> dict[str, Any]:
         "sessions": progress.get(requirement_id, {}).get("sessions", 0),
         "target": progress.get(requirement_id, {}).get("target"),
         "complete": progress.get(requirement_id, {}).get("complete", False),
-    } for requirement_id, therapy, clinician, frequency, duration in session.execute(
+        # The planner leaves school-going clinicians out; the plan shows why instead of a count.
+        "schoolGoing": clinician_id in school_going,
+    } for requirement_id, therapy, clinician, frequency, duration, clinician_id in session.execute(
         select(TreatmentRequirement.id, Department.name, Therapist.name, TreatmentRequirement.sessions_per_week,
-               TreatmentRequirement.duration_months)
+               TreatmentRequirement.duration_months, Therapist.id)
         .join(TreatmentRequirement, TreatmentRequirement.department_id == Department.id)
         .outerjoin(Therapist, Therapist.id == TreatmentRequirement.assigned_therapist_id)
         .where(TreatmentRequirement.patient_id == patient.id, TreatmentRequirement.active.is_(True))
@@ -1705,6 +1757,8 @@ def serialize_patient_preferences(session, patient: Patient) -> dict[str, Any]:
         # For reference beside the day picker: the child comes this many times a week.
         "visitsPerWeek": visits_per_week(session, patient.id),
         "plan": plan,
+        # "(S)"/"School" children only: the "Add in schedule" tick (ticked unless staff unticked it).
+        "school": schedule_state(session, patient),
         "cancelStreak": cancellation_streaks(
             session, datetime.now(ZoneInfo("Asia/Kolkata")).date(), [patient.id]).get(patient.id, 0),
         "cancelStreakWarning": CANCELLATION_STREAK_WARNING,
@@ -1737,6 +1791,10 @@ def therapists_payload(start: date) -> dict[str, Any]:
         from services.shift_service import calendar_shift_data, centre_shift_options
         shifts = calendar_shift_data(session, therapists)["therapistShifts"]
         centre_shifts = centre_shift_options(session, [item.location_id for item in therapists])
+        from services.school_going_doctors import school_going_ids
+        from services.therapist_work_days import days_for, work_days_map
+        school_going = school_going_ids(session)
+        work_days = work_days_map(session)
         rows = [{
             "id": item.id,
             "code": item.therapist_code,
@@ -1753,6 +1811,10 @@ def therapists_payload(start: date) -> dict[str, Any]:
             "shiftNeedsCheck": shifts[item.id]["shiftNeedsCheck"],
             # The centre has no active shift: not scheduled until assigned to a new one.
             "noShift": shifts[item.id]["shiftId"] is None and not shifts[item.id]["shiftDefault"],
+            # School-going clinicians are left out of planning (staff can still add visits by hand).
+            "schoolGoing": item.id in school_going,
+            # Weekdays they are planned on (Monday = 0 ... Saturday = 5); all six unless staff unticked days.
+            "workDays": sorted(days_for(work_days, item.id)),
         } for item in therapists]
     return {"therapists": rows, "weekStart": start.isoformat(), "centreShifts": centre_shifts}
 
@@ -1803,6 +1865,16 @@ def operations_payload(today: date | None = None) -> dict[str, Any]:
         "absences": absences[:20],
         "needsRescheduling": [serialize_appointment(row) for row in attention_rows],
     }
+
+
+def staff_addition_auto_offer_for(target: date | None) -> bool:
+    """True when a staff addition for ``target`` will join the 11:00 WhatsApp offers."""
+    flow = (WORKSPACE_CONTEXT.get() or {}).get("flow")
+    if flow is None or target is None:
+        return False
+    from services.therapy_schedule_template import staff_addition_auto_offer
+
+    return staff_addition_auto_offer(flow, target)
 
 
 class TherapySchedulerHandler(SimpleHTTPRequestHandler):
@@ -2142,9 +2214,24 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
             if parsed.path == "/api/assistant/memory/clear":
                 self.clear_assistant_memory(body)
                 return
+            if parsed.path == "/api/patients/export":
+                self.export_patients(body)
+                return
             match = re.fullmatch(r"/api/patients/(\d+)/status", parsed.path)
             if match:
                 self.save_patient_status(int(match.group(1)), body)
+                return
+            match = re.fullmatch(r"/api/patients/(\d+)/schedule", parsed.path)
+            if match:
+                self.save_school_child_schedule(int(match.group(1)), body)
+                return
+            match = re.fullmatch(r"/api/therapists/(\d+)/school-going", parsed.path)
+            if match:
+                self.save_therapist_school_going(int(match.group(1)), body)
+                return
+            match = re.fullmatch(r"/api/therapists/(\d+)/work-days", parsed.path)
+            if match:
+                self.save_therapist_work_days(int(match.group(1)), body)
                 return
             match = re.fullmatch(r"/api/therapists/(\d+)/status", parsed.path)
             if match:
@@ -2246,6 +2333,41 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
         """Clear only short-lived chat context; the visible transcript remains in the browser."""
         clear_assistant_memory(assistant_session_id(body.get("sessionId")))
         self.send_json({"message": "Temporary assistant memory cleared"})
+
+    def export_patients(self, body: dict[str, Any]) -> None:
+        """Send the patients staff filtered on screen as an Excel download (nothing stored)."""
+        from database.models import AuditLog
+        from services.patient_export import MAX_ROWS, build_patient_workbook, export_filename
+
+        ids = body.get("ids")
+        if (not isinstance(ids, list) or not ids or len(ids) > MAX_ROWS
+                or any(type(item) is not int for item in ids)):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "There are no patients to export. Change the filters and try again.")
+        wanted = set(ids)
+        rows = [row for row in patients_payload()["patients"] if row["id"] in wanted]
+        if not rows:
+            raise ApiError(HTTPStatus.NOT_FOUND, "These patients are no longer listed. Refresh the page and try again.")
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        label = str(body.get("label") or "list")
+        actor = (WORKSPACE_CONTEXT.get() or {}).get("admin_user", "scheduler_manager")
+        with SessionLocal() as session:
+            content = build_patient_workbook(session, rows, today)
+            # Who exported and how many; never the names.
+            session.add(AuditLog(action="patients_export", entity="patients", user=actor,
+                                 new_value=json.dumps({"rows": len(rows), "label": label[:60]})))
+            session.commit()
+        identity = getattr(self, "portal_user", None)
+        if identity:
+            from services.portal_access import accounts
+            accounts().audit(identity["email"], "POST /api/patients/export")
+        filename = export_filename(label, today)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(content)
 
     def save_patient_status(self, patient_id: int, body: dict[str, Any]) -> None:
         """Update internal scheduling eligibility and retain the reason."""
@@ -2367,6 +2489,58 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
             session, body.get("therapistIds"), shift_id, actor,
             acknowledge_affected=body.get("acknowledgeAffected") is True))
         self.send_json({"message": "Shift assigned", **result})
+
+    def save_school_child_schedule(self, patient_id: int, body: dict[str, Any]) -> None:
+        """Staff tick or untick "Add in schedule" for a school child; applies from the next plan."""
+        from services.school_children_schedule import set_in_schedule
+
+        in_schedule = body.get("inSchedule")
+        if type(in_schedule) is not bool:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "Choose whether to add this child to the schedule")
+        context = WORKSPACE_CONTEXT.get() or {}
+        with SessionLocal() as session:
+            try:
+                result = set_in_schedule(session, patient_id, in_schedule,
+                                         context.get("admin_user", "scheduler_manager"))
+            except LookupError as exc:
+                raise ApiError(HTTPStatus.NOT_FOUND, str(exc)) from exc
+            except ValueError as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            session.commit()
+        self.send_json(result)
+
+    def save_therapist_school_going(self, therapist_id: int, body: dict[str, Any]) -> None:
+        """Staff tick or untick "School going"; the planner leaves ticked clinicians out."""
+        from services.school_going_doctors import set_school_going
+
+        school_going = body.get("schoolGoing")
+        if type(school_going) is not bool:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "Choose school going or not")
+        context = WORKSPACE_CONTEXT.get() or {}
+        with SessionLocal() as session:
+            try:
+                result = set_school_going(session, therapist_id, school_going,
+                                          context.get("admin_user", "scheduler_manager"))
+            except LookupError as exc:
+                raise ApiError(HTTPStatus.NOT_FOUND, str(exc)) from exc
+            session.commit()
+        self.send_json(result)
+
+    def save_therapist_work_days(self, therapist_id: int, body: dict[str, Any]) -> None:
+        """Staff tick the weekdays a clinician works; new plans book them only on those days."""
+        from services.therapist_work_days import set_work_days
+
+        context = WORKSPACE_CONTEXT.get() or {}
+        with SessionLocal() as session:
+            try:
+                result = set_work_days(session, therapist_id, body.get("days"),
+                                       context.get("admin_user", "scheduler_manager"))
+            except LookupError as exc:
+                raise ApiError(HTTPStatus.NOT_FOUND, str(exc)) from exc
+            except ValueError as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            session.commit()
+        self.send_json(result)
 
     def save_therapist_status(self, therapist_id: int, body: dict[str, Any]) -> None:
         """Staff set a clinician Active (gets new bookings) or Inactive (gets none)."""
@@ -2505,6 +2679,8 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
             with SessionLocal() as session:
                 if not save:
                     result = preview_admin_reservation(session, appointment_id, patient_id, body.get("wholeVisit", True))
+                    result["autoOffer"] = staff_addition_auto_offer_for(
+                        date.fromisoformat(result["slots"][0]["date"]) if result.get("slots") else None)
                 else:
                     result = reserve_admin_slot(
                         session, source_id=appointment_id, patient_id=patient_id,
@@ -2552,6 +2728,7 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
                     result["message"] = "Appointment confirmed without messaging"
                 else:
                     result = preview_empty_slot(session, opening, body["patientId"])
+                    result["autoOffer"] = staff_addition_auto_offer_for(opening.date)
         except ValueError as exc:
             raise ApiError(HTTPStatus.CONFLICT, str(exc)) from exc
         self.send_json(result)

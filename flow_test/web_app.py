@@ -125,6 +125,13 @@ def handler_for(flow, admin_token: str):
                     result = {"saved": True}
                 elif path == "/api/resume-sending":
                     result = flow.resume_sending()
+                elif path == "/api/school-messaging":
+                    from services.school_messaging import set_school_messaging
+
+                    user = getattr(self, "portal_user", None) or {}
+                    with flow.lock, flow.sessions.begin() as session:
+                        result = set_school_messaging(session, payload.get("on"),
+                                                      user.get("email") or user.get("name") or "staff")
                 elif path == "/api/process" and not flow.live:
                     result = {"processed": flow.drain()}
                 else:

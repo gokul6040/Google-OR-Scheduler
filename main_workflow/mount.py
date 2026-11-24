@@ -276,7 +276,7 @@ def dispatch(request: Any, *, prefix: str = "/workflow") -> None:
     if (request.command, relative) not in {
             ("GET", "/api/state"), ("POST", "/api/publish"), ("POST", "/api/attendance"),
             ("POST", "/api/release"), ("POST", "/api/resolve"), ("POST", "/api/process"),
-            ("POST", "/api/simulate"), ("POST", "/api/resume-sending")}:
+            ("POST", "/api/simulate"), ("POST", "/api/resume-sending"), ("POST", "/api/school-messaging")}:
         request.close_connection = True
         request.send_json({"error": "Workflow route not found"}, 404)
         return

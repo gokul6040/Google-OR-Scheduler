@@ -67,21 +67,38 @@ def test_disabled_workflow_does_not_even_open_a_database():
     assert template.queue_daily_reminders(flow) == 0
 
 
-def test_saved_initial_request_waits_until_nine_ist(monkeypatch):
+def test_night_plan_offer_is_held_until_eleven_ist_the_day_before(monkeypatch):
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
-            return cls(2026, 11, 8, 8, tzinfo=ZoneInfo("Asia/Kolkata")).astimezone(tz)
+            return cls(2026, 11, 8, 2, tzinfo=ZoneInfo("Asia/Kolkata")).astimezone(tz)
+
+    monkeypatch.setattr(template, "datetime", Clock)
+    monkeypatch.setattr(template, "scheduled_template_enabled", lambda flow: True)
+    job = SimpleNamespace(status="QUEUED", next_attempt_at=None, payload=None)
+    payload = {"fields": {"date": "2026-11-09"}}
+    template.schedule_initial_job(SimpleNamespace(), job, payload, date(2026, 11, 9))
+    assert template.OFFER_SEND_TIME == time(11)
+    assert payload["not_before"] == datetime(2026, 11, 8, 11, tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()
+    assert job.status == "RETRY_WAIT"
+    assert job.next_attempt_at == datetime(2026, 11, 8, 5, 30)  # 11:00 IST in UTC
+
+
+def test_saved_initial_request_waits_until_eleven_ist(monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 8, 10, tzinfo=ZoneInfo("Asia/Kolkata")).astimezone(tz)
 
     monkeypatch.setattr(template, "datetime", Clock)
     flow = SimpleNamespace(transport=SimpleNamespace(mode="template", profile=template.PROFILE, timed_schedule=True))
     payload = {"template_profile": template.PROFILE, "template_timed": True,
                "fields": {"date": "2026-11-09"},
-               "not_before": datetime(2026, 11, 8, 9, tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()}
+               "not_before": datetime(2026, 11, 8, 11, tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()}
     job = SimpleNamespace(attempts=1)
     assert not template.prepare_template_job(flow, None, job, payload)
     assert job.status == "RETRY_WAIT"
-    assert job.next_attempt_at == datetime(2026, 11, 8, 3, 30)
+    assert job.next_attempt_at == datetime(2026, 11, 8, 5, 30)
     assert job.attempts == 0
 
 
@@ -104,7 +121,7 @@ def test_reminder_delayed_to_the_visit_day_is_closed_not_retried_in_the_past(mon
 
 
 @pytest.mark.parametrize("sent,expected", [
-    ("2026-11-08 09:00", "2026-11-08 14:00"),  # Normal morning offer: 2 PM.
+    ("2026-11-08 11:00", "2026-11-08 14:00"),  # Normal 11 AM offer: 2 PM.
     ("2026-11-08 13:00", "2026-11-08 14:00"),  # Exactly one hour before 2 PM.
     ("2026-11-08 13:55", "2026-11-08 16:00"),  # Too close to 2 PM: 4 PM instead.
     ("2026-11-08 15:00", "2026-11-08 16:00"),  # Sent after 2 PM: 4 PM.

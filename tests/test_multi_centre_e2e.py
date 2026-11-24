@@ -71,7 +71,7 @@ SCENARIO = {
 
 @pytest.fixture
 def flow(tmp_path, monkeypatch):
-    # Thanal's production message mode: timed four-variable template, held until 09:00 IST.
+    # Thanal's production message mode: timed four-variable template, held until 11:00 IST.
     monkeypatch.setenv("FLOW_TEST_MESSAGE_MODE", "template")
     monkeypatch.setenv("FLOW_TEST_TEMPLATE_PROFILE", "therapy_schedule_v1")
     monkeypatch.setenv("FLOW_TEST_TIMED_TEMPLATE_ENABLED", "true")
@@ -141,7 +141,7 @@ def test_night_plan_follows_every_centres_own_shifts_and_queues_offers_without_s
         jobs = list(session.scalars(select(FlowJob).where(FlowJob.kind == "OFFER")))
     assert len(jobs) == result["offers"]
 
-    # WhatsApp offers are created (template held until 09:00 IST the day before) and never sent here.
+    # WhatsApp offers are created (template held until 11:00 IST the day before) and never sent here.
     flow.drain()
     assert flow.sent == []
     clock = re.compile(r"(\d{1,2}):(\d{2}) ([ap]m) to (\d{1,2}):(\d{2}) ([ap]m)")
@@ -153,6 +153,8 @@ def test_night_plan_follows_every_centres_own_shifts_and_queues_offers_without_s
         centre = fields["centre"].split()[0]
         times = clock.findall(fields["session_details"])
         assert times and fields["therapy_count"].startswith(str(len(times)))
+        starts = [int(h) % 12 * 60 + int(m) + (720 if p == "pm" else 0) for h, m, p, *_ in times]
+        assert starts == sorted(starts)  # Visits are listed in clock order.
         for h1, m1, p1, h2, m2, p2 in times:
             start = int(h1) % 12 * 60 + int(m1) + (720 if p1 == "pm" else 0)
             end = int(h2) % 12 * 60 + int(m2) + (720 if p2 == "pm" else 0)
@@ -215,3 +217,22 @@ def test_zoho_rows_build_for_times_zoho_has_and_hold_times_it_lacks(flow):
     assert built["North"] > 0
     assert all("Zoho has no" in reason for name in ("South", "East") for reason in held[name])
     assert held["South"] and held["East"] and not built["South"] and not built["East"]
+
+
+def test_offer_lists_a_shift_session_by_clock_time_not_session_number():
+    """A 12:35 shift session has a bigger number than the built-in 3:30 pm one but comes first."""
+    from types import SimpleNamespace
+
+    from scheduling.slot_config import encode_slot
+    from services.therapy_schedule_template import template_fields
+
+    midday = encode_slot(slot_def(4).end_time, slot_def(5).start_time)  # 12:35-1:15 pm
+    afternoon = 8  # built-in 3:30-4:10 pm
+    assert midday > afternoon
+    visits = [SimpleNamespace(id=1, slot_index=afternoon, therapy="OT"),
+              SimpleNamespace(id=2, slot_index=midday, therapy="Speech")]
+    ordered = FlowTest._clock_order(visits)
+    assert [item.slot_index for item in ordered] == [midday, afternoon]
+    fields = template_fields((item.therapy, slot_def(item.slot_index).start_time, slot_def(item.slot_index).end_time)
+                             for item in ordered)
+    assert fields["session_details"].index("12:35 pm") < fields["session_details"].index("3:30 pm")

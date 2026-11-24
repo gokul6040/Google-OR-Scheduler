@@ -17,6 +17,85 @@ from flow_test.models import FlowSetting
 from services.thanal_source_reader import _lookup, _lookups, _text
 
 MAP_KEY = "thanal_consultant_identity_map"
+PLAN_REPORT = "All_Therapy_Schedule_Plans"
+
+
+def therapy_name_key(label: Any) -> str:
+    """"Group Therapy", "group  therapy " and "GROUP THERAPY" are one name."""
+    return " ".join(str(label or "").split()).casefold()
+
+
+def bound_therapy_ids(session) -> set[str]:
+    """Zoho therapy record IDs already linked to one of our therapies."""
+    marker = session.get(FlowSetting, MAP_KEY)
+    return set(json.loads(marker.value).get("therapies", {})) if marker else set()
+
+
+def merge_same_name_therapies(reports: dict, bound_ids: set[str] | frozenset = frozenset()) -> tuple[dict, list[dict]]:
+    """User decision (21 Nov 2026): Zoho therapy records with the same name are one therapy.
+
+    Returns a copy of the reports in which every duplicate therapy record (in the doctors'
+    Consultations and in the children's plans) is replaced by the one kept: the record
+    already linked in our system, else the one most doctors use, else the oldest. If two of
+    the duplicates are already linked separately here, merging would join two existing
+    therapies, so they are left as they are and the sync's ambiguity stop still applies.
+    """
+    usage: dict[str, int] = {}
+    records: dict[str, dict] = {}
+
+    def note(item: Any, count: bool) -> None:
+        if isinstance(item, dict) and str(item.get("ID") or "").strip().isdigit() and str(item.get("Value") or "").strip():
+            ident = str(item["ID"]).strip()
+            records.setdefault(ident, item)
+            usage[ident] = usage.get(ident, 0) + (1 if count else 0)
+
+    for row in reports.get("All_Consultants") or []:
+        if isinstance(row, dict) and isinstance(row.get("Consultations"), list):
+            for item in row["Consultations"]:
+                note(item, True)
+    for plan in reports.get(PLAN_REPORT) or []:
+        if isinstance(plan, dict) and isinstance(plan.get("Schedule"), list):
+            for part in plan["Schedule"]:
+                if isinstance(part, dict):
+                    note(part.get("Therapy"), False)
+    groups: dict[str, list[str]] = {}
+    for ident, item in records.items():
+        groups.setdefault(therapy_name_key(item["Value"]), []).append(ident)
+    alias, merges = {}, []
+    for ids in groups.values():
+        if len(ids) < 2:
+            continue
+        linked = [ident for ident in ids if ident in bound_ids]
+        if len(linked) > 1:
+            continue
+        keep = linked[0] if linked else min(ids, key=lambda ident: (-usage[ident], int(ident)))
+        for ident in ids:
+            if ident != keep:
+                alias[ident] = keep
+        merges.append({"name": str(records[keep]["Value"]).strip(), "kept": keep,
+                       "merged": sorted(ident for ident in ids if ident != keep), "records": len(ids)})
+    if not alias:
+        return reports, []
+
+    def replace(item: Any) -> Any:
+        if isinstance(item, dict) and str(item.get("ID") or "").strip() in alias:
+            kept = records[alias[str(item["ID"]).strip()]]
+            return {**item, "ID": kept["ID"], "Value": kept["Value"]}
+        return item
+
+    merged = dict(reports)
+    if isinstance(reports.get("All_Consultants"), list):
+        merged["All_Consultants"] = [
+            {**row, "Consultations": [replace(item) for item in row["Consultations"]]}
+            if isinstance(row, dict) and isinstance(row.get("Consultations"), list) else row
+            for row in reports["All_Consultants"]]
+    if isinstance(reports.get(PLAN_REPORT), list):
+        merged[PLAN_REPORT] = [
+            {**plan, "Schedule": [{**part, "Therapy": replace(part.get("Therapy"))} if isinstance(part, dict) else part
+                                  for part in plan["Schedule"]]}
+            if isinstance(plan, dict) and isinstance(plan.get("Schedule"), list) else plan
+            for plan in reports[PLAN_REPORT]]
+    return merged, sorted(merges, key=lambda item: item["name"].casefold())
 
 
 def prepare_consultants(rows: list[dict]) -> dict:
@@ -75,6 +154,12 @@ def sync_consultants(flow: Any, rows: list[dict], *, apply: bool = False) -> dic
     """Dry-run by default; commit one complete verified master or change nothing."""
     if getattr(flow, "source_name", "") != "thanal/eic" or flow.is_test:
         raise ValueError("Consultant import requires the prepared Thanal main workflow")
+    # Same-name therapies are one therapy. The nightly sync merges before calling this, so the
+    # store is read only when duplicates are still present (the stand-alone consultant import).
+    if isinstance(rows, list) and merge_same_name_therapies({"All_Consultants": rows})[1]:
+        with flow.sessions() as session:
+            bound = bound_therapy_ids(session)
+        rows = merge_same_name_therapies({"All_Consultants": rows}, bound)[0]["All_Consultants"]
     prepared = prepare_consultants(rows)
     result = {**prepared["summary"], "issues": list(prepared["issues"]),
               "mode": "VALIDATION ONLY", "messages_sent": 0, "consultants_written": 0}

@@ -136,9 +136,17 @@ def load_scheduling_problem(
     counted_outside = course_session_counts(
         session, [identifier for identifier, target in targets.items() if target is not None],
         exclude=(week_start, week_end))
+    # School-going clinicians (24 Nov 2026) are never planned: their therapy asks for no
+    # sessions, so the child's other therapies are planned on their own. Saved visits stay.
+    from services.school_going_doctors import school_going_ids
+    # School children staff unticked ("Add in schedule", 24 Nov 2026) are left out the same way.
+    from services.school_children_schedule import not_in_schedule_ids
+
+    school_going = school_going_ids(session)
+    unticked_children = not_in_schedule_ids(session)
 
     def weekly_demand(item, eligible: bool) -> int:
-        if not eligible:
+        if not eligible or item.assigned_therapist_id in school_going or item.patient_id in unticked_children:
             return 0
         target = targets.get(item.id)
         if target is None:
@@ -173,10 +181,15 @@ def load_scheduling_problem(
 
     shift_context = load_shift_context(session)
     all_sessions = [slot.slot_index for slot in catalog_slots()]
+    # Staff-set working days (24 Nov 2026): a part-week clinician gets no new visits on other
+    # weekdays. Saved visits on those days stay valid (re-opened for them below).
+    from services.therapist_work_days import days_for, work_days_map
+
+    work_days = work_days_map(session)
     therapist_availability = {
         (therapist_id, weekday, slot)
         for therapist_id, therapist in therapists.items()
-        for weekday in range(6)
+        for weekday in sorted(days_for(work_days, therapist_id))
         for slot in shift_context.therapist_sessions(therapist_id, therapist.location_id)
     }
     therapist_unavailable = session.scalars(select(TherapistAvailability).where(
@@ -267,7 +280,8 @@ def load_scheduling_problem(
     configured = shift_context.configured_locations()
     for item in pinned:
         key = (item.therapist_id, item.date.weekday(), item.slot_index)
-        if item.location_id in configured and key not in marked_unavailable:
+        off_day = item.date.weekday() not in days_for(work_days, item.therapist_id)
+        if (item.location_id in configured or off_day) and key not in marked_unavailable:
             therapist_availability.add(key)
         pinned_sessions.setdefault(item.location_id, set()).add(item.slot_index)
     timetables = {

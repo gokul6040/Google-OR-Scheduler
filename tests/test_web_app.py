@@ -407,7 +407,7 @@ def test_patient_details_show_current_plan_and_assigned_clinician(db_session, mo
     payload = web_app.patient_preferences_payload(patient.id)
     assert payload["plan"] == [{"therapy": "Speech Therapy", "clinician": "Assigned Clinician",
                                 "sessionsPerWeek": 2, "durationMonths": 3,
-                                "sessions": 0, "target": 24, "complete": False}]
+                                "sessions": 0, "target": 24, "complete": False, "schoolGoing": False}]
     # Oldest saves stored no time: the band comes from the scores.
     assert payload["preference"] == {"days": [2], "times": ["13:15", "13:55", "14:35", "15:30", "16:10"]}
     assert payload["patient"]["active"] is False
@@ -549,9 +549,9 @@ def test_schedule_payload_contains_display_ready_appointment(db_session, monkeyp
     assert [item["start"] for item in payload["sessions"]] == [
         "09:00", "09:40", "10:35", "11:15", "11:55", "13:15", "13:55", "14:35", "15:30", "16:10"]
     assert payload["slotLabels"]["5"] == "13:15–13:55"
-    assert payload["shiftOptions"] == ["Shift 1"]
+    assert payload["shiftOptions"] == ["Regular Shift"]
     doctor = payload["therapists"][0]
-    assert doctor["shiftName"] == "Shift 1" and doctor["sessions"] == list(range(10))
+    assert doctor["shiftName"] == "Regular Shift" and doctor["sessions"] == list(range(10))
     assert {"start": "12:35", "end": "13:15", "kind": "lunch"} in doctor["breaks"]
     assert payload["appointments"] == [{
         "id": appointment.id,

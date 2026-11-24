@@ -648,3 +648,38 @@ def test_paused_offer_uses_updated_contact_and_stays_held_during_import(root_sto
             assert json.loads(job.payload)["recipient"] == "919999999901"
     finally:
         enabled.engine.dispose()
+
+
+def test_patients_export_downloads_the_listed_patients_as_excel(root_main, monkeypatch):
+    """Patients page "Export to Excel" (20 Nov 2026): exactly the filtered rows, no phone numbers, audited."""
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    import web_app
+
+    monkeypatch.setattr(web_app, "ProductionSessionLocal", lambda: pytest.fail("Main storage was opened"))
+    patients = payload("/api/patients")[1]["patients"]
+    chosen = [item for item in patients if item["code"] in {"TEST-A", "TEST-H"}]
+    status, content = request("/api/patients/export", {"ids": [item["id"] for item in chosen], "label": "active"}, token=KEY)
+    assert status == 200 and content[:2] == b"PK"  # An .xlsx file, sent straight back (nothing stored).
+    sheet = load_workbook(BytesIO(content)).active
+    header, *rows = list(sheet.iter_rows(values_only=True))
+    assert header[:4] == ("Patient ID", "Name", "Centre", "Status")
+    assert not any("phone" in str(title).lower() for title in header)
+    assert sorted(row[0] for row in rows) == ["TEST-A", "TEST-H"]
+    assert all(row[4] for row in rows)  # Each child's therapies with their doctor.
+    with root_main.flow.sessions() as session:
+        audit = session.scalars(select(AuditLog).where(AuditLog.action == "patients_export")).one()
+    assert json.loads(audit.new_value) == {"rows": 2, "label": "active"}
+    assert request("/api/patients/export", {"ids": [], "label": "active"}, token=KEY)[0] == 400
+    assert request("/api/patients/export", {"ids": ["1"], "label": "x"}, token=KEY)[0] == 400
+    assert request("/api/patients/export", {"ids": [chosen[0]["id"]]}, token="wrong")[0] == 401
+
+
+def test_patients_export_file_name_is_safe():
+    from services.patient_export import export_filename
+
+    assert export_filename("active", date(2026, 11, 20)) == "patients_active_2026-11-20.xlsx"
+    assert export_filename('all-filtered"/../x', date(2026, 11, 20)) == "patients_all-filtered-x_2026-11-20.xlsx"
+    assert export_filename("", date(2026, 11, 20)) == "patients_list_2026-11-20.xlsx"

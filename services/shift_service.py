@@ -32,7 +32,9 @@ from scheduling.slot_config import (
 
 STATUSES = ("draft", "active", "inactive", "archived")  # inactive = Shift 1 kept but not used
 BREAK_KINDS = ("short", "lunch")
-STANDARD_NAME = "Shift 1"
+# The default shift's starting name (user decision, 20 Nov 2026: "Regular Shift", was "Shift 1").
+# Staff can rename it like any other shift; a stored shift keeps the name staff gave it.
+STANDARD_NAME = "Regular Shift"
 NO_SHIFT_NAME = "No shift"
 # The original timetable, with its breaks, as a shift.
 STANDARD_ITEMS = (
@@ -718,7 +720,7 @@ def reactivate_shift(session, shift_id: int, actor: str, *, acknowledge_affected
     context = load_shift_context(session)
     shift = context.shifts.get(shift_id)
     if shift is None or shift.status != "inactive":
-        raise ShiftActionError("Only a deactivated Shift 1 can be reactivated. Refresh the page.")
+        raise ShiftActionError("Only the centre's deactivated default shift can be reactivated. Refresh the page.")
     location_id, length = shift.location_id, shift.session_minutes
     others = [item for item in context.shifts.values() if item.location_id == location_id
               and item.id != shift.id and item.status in ("active", "draft")]
