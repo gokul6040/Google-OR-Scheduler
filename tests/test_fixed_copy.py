@@ -375,6 +375,23 @@ def switch(flow, centre, on, now):
         fixed_copy.switch_centre(s, centre, on, actor="t", now=now)
 
 
+def test_staged_activation_keeps_the_previous_saturday_with_the_planner(flow):
+    child, doctor, therapy, centre = plans(flow)[0]
+    entry(flow, child, doctor, therapy, centre, 7, start=MONDAY)
+    saturday = MONDAY - timedelta(days=2)
+    now = at(MONDAY - timedelta(days=4), 18)
+    with flow.sessions.begin() as s:
+        fixed_copy.switch_centre(s, centre, True, actor="test", now=now, start_on=MONDAY)
+    with flow.sessions() as s:
+        assert centre not in fixed_copy.not_planned(s, saturday)
+        assert centre in fixed_copy.not_planned(s, MONDAY)
+    assert fixed_copy.copy_day(flow, saturday) is None
+    assert fixed_copy.copy_day(flow, MONDAY)["added"] == 1
+    switch(flow, centre, False, now)
+    with flow.sessions() as s:
+        assert fixed_copy.activation_date(s, centre) is None
+
+
 def test_turning_a_centre_on_and_off_changes_who_makes_the_day(flow):
     child, doctor, therapy, centre = plans(flow)[0]
     entry(flow, child, doctor, therapy, centre, 7)

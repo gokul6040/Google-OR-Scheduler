@@ -64,7 +64,14 @@ repeats every week. Each centre fills its own. Staff change it in a **Fixed Sche
     child or clinician, a centre meeting, and a time staff already used for another visit that day.
   - Back-to-back slots become one visit. A different clinician, a therapy outside the plan, a day
     off or a school child left out of daily planning is copied as staff decided it.
-  - Offers are queued as for any saved plan, one per child and day. The job never sends.
+  - While WhatsApp is paused, new Thanal fixed bookings are saved as CONFIRMED for the
+    existing Zoho Scheduled mapping. No offer, reminder or parent Yes is recorded. The audit
+    action is fixed_scheduled_without_message. Registrations held for Zoho review are skipped
+    and reported. Manual bookings, earlier copies and solver visits keep their existing rules.
+    The normal 23:00 IST push and 07:00 retry use the same appointment keys and validation.
+    At WhatsApp restart set MAIN_WORKFLOW_FIXED_WHATSAPP_ENABLED=true on the daily planner
+    with live messaging enabled. New copies then queue offers per child and centre as usual.
+    The job never sends. Covered by tests/test_thanal_export.py.
   - A centre's day is copied once. A rerun never adds visits again or undoes staff changes. If the
     copy fails, nothing is saved and staff are alerted; if only the solver fails for the other
     centres, the copy stays and the alert says so. The copy is the day's "initial plan" in History.
@@ -73,6 +80,8 @@ repeats every week. Each centre fills its own. Staff change it in a **Fixed Sche
     in daily use and turns it on or off, from the next 2 AM run. Visits already on the calendar do not
     change. Turning on shows the slots for the next six working days, warns about empty ones, and is
     refused when all are empty. Off hands the centre back to the planner. Every centre starts Off.
+  A staged rollout can set the first visit date explicitly. Before that date the regular planner
+  still covers that centre. Switching off clears this date. Tested in tests/test_fixed_copy.py.
 - **Implemented — suggestions after adding a child (decided 23 Dec 2026: free slots and back to back
   "should be together").** Once a child is added or replaces another, one window shows places for the
   therapies in their plan that still need weekly sessions. It also opens from any child's slot.

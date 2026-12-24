@@ -65,7 +65,7 @@
     const issues = data.issues.length;
     root.insertAdjacentHTML("beforeend", `
       <div class="fixed-note"><div><strong>Daily use: ${data.inUse ? "On" : "Off"}</strong><span>${data.inUse
-        ? "At 2 AM, the next day’s visits are copied from this timetable. For a change to one day only, use the Schedule calendar."
+        ? (data.inUseFrom ? "Effective from " + data.inUseFrom + ". " : "") + "At 2 AM, the next day’s visits are copied from this timetable. For a change to one day only, use the Schedule calendar."
         : "The planner makes this centre’s daily visits. This timetable creates no visits or messages until you turn it on."}</span><span>Changes here repeat every week.</span></div>
         <button type="button" class="${data.inUse ? "secondary-button" : "primary-button"}" id="fixedSwitch">Turn ${data.inUse ? "off" : "on"}</button></div>
       <div class="schedule-toolbar">

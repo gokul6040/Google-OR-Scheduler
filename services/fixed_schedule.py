@@ -284,8 +284,10 @@ def overview(session: Session, location_id: int | None, start_value: object = No
     if location_id is None:
         return payload
 
-    from services.fixed_copy import fixed_centres, next_days
+    from services.fixed_copy import activation_date, fixed_centres, next_days
     payload["inUse"] = location_id in fixed_centres(session)
+    starts = activation_date(session, location_id) if payload["inUse"] else None
+    payload["inUseFrom"] = starts.isoformat() if starts else None
     payload["nextDays"] = next_days(session, location_id)
     mine = [item for item in book.items if item.location_id == location_id]
     current = [item for item in mine if _covers(item, first_day(start, item.weekday))]

@@ -15,6 +15,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import json
+import os
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -44,12 +45,21 @@ ACTOR = "fixed_schedule"
 PLACEHOLDER = "ADMIN_RESERVATION_ONLY"
 
 
-def fixed_centres(session: Session) -> set[int]:
+def activation_date(session: Session, location_id: int) -> date | None:
+    """First visit date covered by a staged activation, if one was specified."""
+    value = read_workflow_setting(session, f"fixed_start_{location_id}")
+    return date.fromisoformat(json.loads(value)) if value and value != "null" else None
+
+
+def fixed_centres(session: Session, target: date | None = None) -> set[int]:
     """Centres whose daily visits come from the Fixed Schedule; empty until one is switched on."""
     try:
-        return {int(value) for value in json.loads(read_workflow_setting(session, SETTING_KEY) or "[]")}
+        centres = {int(value) for value in json.loads(read_workflow_setting(session, SETTING_KEY) or "[]")}
     except (TypeError, ValueError):
         return set()
+    if target is None:
+        return centres
+    return {centre for centre in centres if (activation_date(session, centre) or date.min) <= target}
 
 
 def next_days(session: Session, location_id: int, now: datetime | None = None) -> list[dict]:
@@ -72,7 +82,8 @@ def next_days(session: Session, location_id: int, now: datetime | None = None) -
     return found
 
 
-def switch_centre(session: Session, location_id: object, on: object, *, actor: str, now: datetime | None = None) -> None:
+def switch_centre(session: Session, location_id: object, on: object, *, actor: str, now: datetime | None = None,
+                  start_on: date | None = None) -> None:
     """Choose what makes a centre's daily visits from the next 2 AM run: its Fixed Schedule or the planner."""
     from flow_test.models import FlowSetting
 
@@ -93,14 +104,17 @@ def switch_centre(session: Session, location_id: object, on: object, *, actor: s
     if after == before:
         return
     _setting(session, SETTING_KEY, sorted(after))
+    if start_on or activation_date(session, centre.id):
+        _setting(session, f"fixed_start_{centre.id}", start_on.isoformat() if on and start_on else None)
     session.add(AuditLog(action="fixed_schedule_switched", entity=f"location:{centre.id}", user=(actor or "staff")[:80],
-                         old_value=json.dumps({"on": centre.id in before}), new_value=json.dumps({"on": on})))
+                         old_value=json.dumps({"on": centre.id in before}),
+                         new_value=json.dumps({"on": on, "from": start_on.isoformat() if on and start_on else None})))
     session.flush()
 
 
 def not_planned(session: Session, target: date) -> set[int]:
     """Centres the solver must leave alone on this day: on the Fixed Schedule, or closed."""
-    return fixed_centres(session) | set(closed_centres(session, target))
+    return fixed_centres(session, target) | set(closed_centres(session, target))
 
 
 def planner_needed(session: Session, target: date) -> bool:
@@ -158,11 +172,13 @@ def _away(rows: list, slot: int) -> bool:
     return any(row.full_day or slot in absence_sessions(row.start_slot, row.end_slot) for row in rows)
 
 
-def copy_centre(session: Session, target: date, centre: Location) -> Copied:
+def copy_centre(session: Session, target: date, centre: Location, *, schedule_directly: bool = False) -> Copied:
     """Create one centre's visits for one day from its timetable, inside the caller's transaction."""
     from database.models import FixedScheduleEntry
 
     report = Copied(centre.name)
+    held = (set(json.loads(read_workflow_setting(session, "zoho_quarantined_patients") or "[]"))
+            if schedule_directly else set())
     weekday = target.weekday()
     rows = [] if not table_present(session) else list(session.scalars(select(FixedScheduleEntry).where(
         FixedScheduleEntry.location_id == centre.id, FixedScheduleEntry.weekday == weekday,
@@ -203,6 +219,8 @@ def copy_centre(session: Session, target: date, centre: Location) -> Copied:
             continue
         if child is None or not child.active:
             reason = "the child is inactive"
+        elif child.patient_code in held:
+            reason = "the Zoho registration needs staff review"
         elif doctor is None or not doctor.active or doctor.location_id != centre.id:
             reason = "the clinician is inactive or at another centre"
         elif _away(doctor_away[row.therapist_id], row.slot_index):
@@ -226,7 +244,8 @@ def copy_centre(session: Session, target: date, centre: Location) -> Copied:
             continue
         new = Appointment(patient_id=row.patient_id, therapist_id=row.therapist_id, department_id=row.department_id,
                           location_id=centre.id, date=target, slot_index=row.slot_index,
-                          status=AppointmentStatus.PROPOSED, source=SOURCE)
+                          status=AppointmentStatus.CONFIRMED if schedule_directly else AppointmentStatus.PROPOSED,
+                          source=SOURCE)
         booked.append(new)  # Later slots are checked against this one too.
         visits[row.patient_id].append(new)
 
@@ -240,6 +259,9 @@ def copy_centre(session: Session, target: date, centre: Location) -> Copied:
                 runs.append([item])
         for run in runs:
             _save_visit(session, run, plans, closed_child, closed_doctor)
+            if schedule_directly:
+                session.add_all(AuditLog(action="fixed_scheduled_without_message", entity=f"appointment:{item.id}",
+                                         user=ACTOR, new_value=target.isoformat()) for item in run)
             report.added += len(run)
     session.flush()
     return report
@@ -303,24 +325,36 @@ def check_day(flow: Any, target: date) -> dict | None:
 
 
 def copy_day(flow: Any, target: date, *, record: bool = True, rehearse: bool = False) -> dict | None:
-    """Copy every switched-on centre's day once, queue its offers, and tell staff what was left out.
+    """Copy each enabled centre once, queue offers when enabled, and report skipped sessions.
 
     Returns None when no centre is waiting to be copied. All centres are saved together or not at all.
     """
     with flow.lock, flow.sessions.begin() as session:
         done = copied_centres(session, target)
         centres = [row for row in session.scalars(select(Location).where(
-            Location.id.in_(fixed_centres(session)), Location.active.is_(True)).order_by(Location.id))
+            Location.id.in_(fixed_centres(session, target)), Location.active.is_(True)).order_by(Location.id))
             if row.id not in done]
         if not centres:
             return None
         closed = closed_centres(session, target)
+        # An external sender can be stopped while the populated workflow stays in live mode.
+        # Only newly created Thanal copies bypass offers during the messaging pause.
+        from main_workflow.thanal_export import enabled as is_thanal
+
+        direct = is_thanal(flow) and (
+            not flow.live or os.getenv("MAIN_WORKFLOW_FIXED_WHATSAPP_ENABLED", "false").strip().lower() != "true"
+        )
+        if direct:
+            # Normally enforced by _publish, which has no offers to create during the pause.
+            from flow_test.zoho_import import require_reconciled_source
+
+            require_reconciled_source(session)
         reports = {}
         for centre in centres:
             reports[centre.id] = (Copied(centre.name, holiday=closed[centre.id]) if centre.id in closed
-                                  else copy_centre(session, target, centre))
+                                  else copy_centre(session, target, centre, schedule_directly=direct))
         added = sum(report.added for report in reports.values())
-        offers = flow._publish(session, target) if added else 0
+        offers = flow._publish(session, target) if added and not direct else 0
         # A closed centre is not marked as copied: nothing was copied for it.
         _mark_copied(session, target, set(reports) - set(closed))
         for location_id, report in reports.items():

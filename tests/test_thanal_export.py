@@ -42,6 +42,57 @@ def booked(thanal_flow, reports, monkeypatch):
     return thanal_flow
 
 
+@pytest.mark.parametrize("mode", ["paused", "preview", "resumed", "held"])
+def test_fixed_copy_uses_scheduled_without_a_parent_reply(thanal_flow, reports, monkeypatch, mode):
+    from database.models import AuditLog, FixedScheduleEntry
+    from flow_test.models import FlowJob, FlowOffer
+    from services import fixed_copy
+
+    flow = thanal_flow
+    apply_snapshot(flow, reports, window=FIRST)
+    monkeypatch.setattr(thanal_export, "default_catalog", lambda: deepcopy(CATALOG))
+    monkeypatch.setattr(flow, "live", mode != "preview")
+    monkeypatch.setenv("MAIN_WORKFLOW_PUSH_UNSENT_AS_SCHEDULED", "false")
+    monkeypatch.delenv("MAIN_WORKFLOW_FIXED_WHATSAPP_ENABLED", raising=False)
+    if mode in ("resumed", "preview"):
+        monkeypatch.setenv("MAIN_WORKFLOW_FIXED_WHATSAPP_ENABLED", "true")
+    with flow.sessions.begin() as session:
+        patient = session.scalar(select(Patient))
+        patient.active = True
+        first, second = session.scalars(select(TreatmentRequirement).order_by(TreatmentRequirement.id))
+        fixed_copy._setting(session, fixed_copy.SETTING_KEY, [first.location_id])
+        if mode == "held":
+            fixed_copy._setting(session, "zoho_quarantined_patients", [patient.patient_code])
+        session.add(FixedScheduleEntry(patient_id=patient.id, location_id=first.location_id,
+            therapist_id=first.assigned_therapist_id, department_id=first.department_id,
+            weekday=DAY.weekday(), slot_index=0, start_date=DAY, created_by="staff"))
+        session.add(Appointment(patient_id=patient.id, location_id=second.location_id,
+            therapist_id=second.assigned_therapist_id, department_id=second.department_id,
+            treatment_requirement_id=second.id, slot_index=1, date=DAY, source="manual",
+            status=AppointmentStatus.PENDING_CONFIRMATION))
+    result = fixed_copy.copy_day(flow, DAY)
+    assert result["added"] == int(mode != "held")
+    assert result["offers"] == int(mode == "resumed")
+    with flow.sessions() as session:
+        assert session.scalar(select(Appointment.status).where(
+            Appointment.source == "manual")) == AppointmentStatus.PENDING_CONFIRMATION
+        if mode == "resumed":
+            assert session.scalar(select(FlowOffer)).state == "PENDING"
+            return
+        assert session.scalar(select(FlowOffer)) is None
+        assert session.scalar(select(FlowJob).where(FlowJob.kind.in_(("TEXT", "OFFER")))) is None
+        if mode == "held":
+            assert result["centres"][0]["leftOut"] == 1
+            return
+        assert session.scalar(select(AuditLog).where(AuditLog.action == "fixed_scheduled_without_message"))
+    assert fixed_copy.copy_day(flow, DAY) is None
+    preview = export_preview(flow, DAY)
+    assert [row["fields"]["Status"] for row in preview["changes"]] == ["Scheduled"]
+    assert preview["wouldAssumeAcceptedVisits"] == 0
+    _mark_pushed(flow)
+    assert export_preview(flow, DAY)["changes"] == []
+
+
 def exchange_for(flow):
     def exchange(operation, body):
         if operation == "preview":
