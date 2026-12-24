@@ -23,8 +23,9 @@ from database.models import (
     TherapistAvailability,
     TreatmentRequirement,
 )
-from scheduling.types import RequirementInput, ScheduledAppointment, SchedulingProblem
+from scheduling.types import RequirementInput, ScheduledAppointment, SchedulingProblem, meeting_blocks_slot
 from scheduling.slot_config import SLOTS, catalog_slots, known_slot, slot_def, timetable_for
+from services.meeting_service import load_meeting_slots
 
 
 ACTIVE_SCHEDULE_STATUSES = (
@@ -290,6 +291,7 @@ def load_scheduling_problem(
     }
     return SchedulingProblem(
         timetables=timetables,
+        meeting_slots=load_meeting_slots(session),
         week_start=week_start,
         requirements=inputs,
         therapist_availability=therapist_availability,
@@ -435,11 +437,19 @@ def save_proposed_schedule(session, result, week_start: date, horizon_days: int 
             Appointment.status.in_(ACTIVE_SCHEDULE_STATUSES),
         ))
     }
-    new_patient_ids = {
-        item.patient_id for item in result.appointments
+    new_appointments = [
+        item for item in result.appointments
         if (item.patient_id, item.requirement_id, item.therapist_id, item.date, item.slot_index) not in existing
-    }
+    ]
+    new_patient_ids = {item.patient_id for item in new_appointments}
     if new_patient_ids:
+        location_ids = {item.location_id for item in new_appointments}
+        session.execute(select(Location.id).where(Location.id.in_(location_ids))
+                        .order_by(Location.id).with_for_update()).all()
+        meetings = load_meeting_slots(session)
+        if any(meeting_blocks_slot(meetings, item.location_id, item.date.weekday(), item.slot_index)
+               for item in new_appointments):
+            raise ValueError("A therapy slot is now reserved for a centre meeting. Generate a fresh preview.")
         active = dict(session.execute(select(Patient.id, Patient.active).where(
             Patient.id.in_(new_patient_ids),
         ).order_by(Patient.id).with_for_update()).all())

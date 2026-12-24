@@ -34,6 +34,7 @@ REASON_PRIORITY = (
     "PATIENT_AVAILABILITY",
     "LOCATION_TRANSITION_IMPOSSIBLE",
     "CONSECUTIVE_BLOCK_UNAVAILABLE",
+    "CENTRE_MEETING",
     "LOCATION_CAPACITY",
     "THERAPIST_CAPACITY",
     "PATIENT_DAILY_VISIT_LIMIT",
@@ -561,6 +562,21 @@ def generate_weekly_schedule(
         else:
             model.Add(sum(bundle_vars) <= 1)
 
+    # A child's fullest visit of the week (every therapy still due) is booked before
+    # the smaller follow-up visits, so a full day never books only part of their plan.
+    # A fuller visit that cannot happen at all in this run (doctor away, plan not
+    # started) does not block the smaller ones: the child still gets what is possible.
+    visits_in_order = defaultdict(list)
+    for bundle in bundles:
+        visits_in_order[(bundle.patient_id, bundle.items[0].location_id, bundle.period_index)].append(bundle)
+    for group in visits_in_order.values():
+        group = sorted((b for b in group if candidates[b.id]), key=lambda bundle: bundle.occurrence_index)
+        for earlier, later in zip(group, group[1:]):
+            model.Add(
+                sum(variables[(later.id, *c)] for c in candidates[later.id])
+                <= sum(variables[(earlier.id, *c)] for c in candidates[earlier.id])
+            )
+
     # Frequency occurrences are daily bundles: a patient can receive at most one bundle per day.
     patient_day_bundles = defaultdict(list)
     for bundle in bundles:
@@ -662,12 +678,19 @@ def generate_weekly_schedule(
     solver.parameters.max_time_in_seconds = settings.max_time_seconds
     solver.parameters.random_seed = settings.random_seed
     solver.parameters.num_search_workers = settings.num_search_workers
-    # The demo model is a large weighted set-packing problem. Disabling expensive
-    # presolve/linearization produces a valid incumbent quickly and lets the time
-    # limit improve it, instead of timing out before the first feasible solution.
-    solver.parameters.cp_model_presolve = False
-    solver.parameters.linearization_level = 0
+    # Presolve lets CP-SAT reach the best plan (preferred days and times honoured)
+    # in seconds on real centres; without it the search stopped at the time limit
+    # with a poor plan. If presolve finds no plan at all (a very large model), fall
+    # back to the old fast-incumbent settings so a plan is never worse than before.
     status_code = solver.Solve(model)
+    if status_code not in (cp_model.OPTIMAL, cp_model.FEASIBLE, cp_model.INFEASIBLE, cp_model.MODEL_INVALID):
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = settings.max_time_seconds
+        solver.parameters.random_seed = settings.random_seed
+        solver.parameters.num_search_workers = settings.num_search_workers
+        solver.parameters.cp_model_presolve = False
+        solver.parameters.linearization_level = 0
+        status_code = solver.Solve(model)
     status = solver.StatusName(status_code)
 
     if status_code not in (cp_model.OPTIMAL, cp_model.FEASIBLE):

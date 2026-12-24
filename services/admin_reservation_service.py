@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, timedelta
 import hashlib
 import json
@@ -22,6 +22,8 @@ from database.repository import (
     ACTIVE_SCHEDULE_STATUSES, _plan_end_date, course_session_counts, course_target,
 )
 from scheduling.slot_config import SLOTS, known_slot, peak_booked, slot_def, valid_consecutive_block
+from scheduling.types import meeting_blocks_slot
+from services.meeting_service import load_meeting_slots
 from services.shift_service import STANDARD_NAME, centre_timetable, load_shift_context
 from services.patient_status_service import lock_patient
 
@@ -115,6 +117,7 @@ def preview_empty_slot(session: Session, opening: EmptySlot, patient_id: int) ->
     ):
         if session.get(model, identifier) is None:
             raise ValueError("Choose an existing doctor, therapy, and branch")
+    opening = replace(opening, department_id=plan_department(session, opening, patient_id))
     source = Appointment(
         patient_id=patient_id, therapist_id=opening.therapist_id,
         department_id=opening.department_id, location_id=opening.location_id,
@@ -123,10 +126,52 @@ def preview_empty_slot(session: Session, opening: EmptySlot, patient_id: int) ->
     return _preview_reservation(session, [source], patient_id, None, False, opening)
 
 
+def plan_department(session: Session, opening: EmptySlot, patient_id: int) -> int:
+    """The therapy to book when staff add a child to a doctor's empty slot.
+
+    The calendar offers the doctor's own Zoho department (often "... Assessment"), while the
+    child's plan names the therapy given (e.g. "Occupational Therapy Session"). Use the
+    child's plan: first a therapy planned with this doctor, then a therapy this doctor gives
+    other children; with several, the one the child still needs most this week. If nothing
+    in the plan fits, or staff picked a therapy on purpose, keep it (its warnings then apply).
+    """
+    plans = list(session.scalars(select(TreatmentRequirement).where(
+        TreatmentRequirement.patient_id == patient_id, TreatmentRequirement.active.is_(True),
+        TreatmentRequirement.sessions_per_week > 0,
+    ).order_by(TreatmentRequirement.sequence_order, TreatmentRequirement.id)))
+    doctor = session.get(Therapist, opening.therapist_id)
+    # Only the calendar's default (the doctor's own label) is swapped; a therapy staff
+    # picked on purpose (Filters → Therapy) is kept and warned about as before.
+    if (not plans or doctor is None or opening.department_id != doctor.department_id
+            or any(item.department_id == opening.department_id for item in plans)):
+        return opening.department_id
+    with_doctor = [item for item in plans if item.assigned_therapist_id == opening.therapist_id]
+    if not with_doctor:
+        gives = set(session.scalars(select(TreatmentRequirement.department_id).where(
+            TreatmentRequirement.assigned_therapist_id == opening.therapist_id,
+            TreatmentRequirement.active.is_(True),
+        )))
+        with_doctor = [item for item in plans if item.department_id in gives]
+    if not with_doctor:
+        return opening.department_id
+    week_start = opening.date - timedelta(days=opening.date.weekday())
+    booked = Counter(session.scalars(select(Appointment.treatment_requirement_id).where(
+        Appointment.patient_id == patient_id,
+        Appointment.date.between(week_start, week_start + timedelta(days=5)),
+        Appointment.status.in_(ACTIVE_SCHEDULE_STATUSES),
+    )))
+    best = max(with_doctor, key=lambda item: item.sessions_per_week - booked[item.id])
+    return best.department_id
+
+
 def _preview_reservation(
     session: Session, sources: list[Appointment], patient_id: int,
     source_id: int | None, whole_visit: bool, opening: EmptySlot | None = None,
 ) -> dict:
+    meetings = load_meeting_slots(session)
+    if any(meeting_blocks_slot(meetings, item.location_id, item.date.weekday(), item.slot_index)
+           for item in sources):
+        raise ValueError("This slot is reserved for a centre meeting.")
     patient = session.get(Patient, patient_id)
     if patient is None:
         raise ValueError("Select a patient from the patient list")
@@ -153,7 +198,12 @@ def _preview_reservation(
         capability = doctor.department_id == opening.department_id or _optional_mapping_exists(session, TherapistCapability,
             TherapistCapability.therapist_id == doctor.id,
             TherapistCapability.department_id == opening.department_id,
-        )
+        ) or session.scalar(select(TreatmentRequirement.id).where(
+            # A therapy this doctor is planned to give children (Zoho plans) is one they give.
+            TreatmentRequirement.assigned_therapist_id == doctor.id,
+            TreatmentRequirement.department_id == opening.department_id,
+            TreatmentRequirement.active.is_(True),
+        ).limit(1)) is not None
         if not capability:
             warn("THERAPIST_CAPABILITY", "This therapy is not listed among the doctor's capabilities.")
         branch = doctor.location_id == opening.location_id or _optional_mapping_exists(session, TherapistLocation,
@@ -166,6 +216,10 @@ def _preview_reservation(
             warn("INACTIVE_THERAPY", "The selected therapy is inactive.")
         if opening.date.weekday() == 6:
             warn("NON_OPERATIONAL_DAY", "This date is outside the Monday–Saturday scheduling week.")
+    from services.holidays import closed_centres
+    closed = closed_centres(session, sources[0].date)
+    if sources[0].location_id in closed:
+        warn("CENTRE_HOLIDAY", f"The centre is closed on this day ({closed[sources[0].location_id]}).")
     partial = sources[0].bundle_id and session.scalar(
         select(Appointment.id).where(
             Appointment.bundle_id == sources[0].bundle_id,

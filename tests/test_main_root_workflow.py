@@ -3,6 +3,7 @@
 from copy import deepcopy
 from datetime import date, datetime
 import json
+from urllib.parse import quote
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -86,6 +87,21 @@ def test_main_calendar_staff_cancel_uses_its_bound_store(root_main, monkeypatch)
     status, calendar = payload(f"/api/schedule?start={DAY}&days=1")
     assert status == 200 and calendar["staffCancellationEnabled"]
     assert next(a for a in calendar["appointments"] if a["id"] == identifier)["status"] == "CANCELLED_PATIENT"
+
+
+def test_main_meeting_settings_use_the_workflow_store_and_invalidate_a_daily_preview(root_main):
+    generate = {"start": str(DAY), "patients": ["TEST-A"], "searchSeconds": 20}
+    status, draft = payload("/api/schedules/generate", generate)
+    assert status == 201 and draft["newSessions"] > 0
+    appointment = next(item for item in draft["appointments"] if item["patientCode"] == "TEST-A")
+    meeting = {"locationId": appointment["locationId"], "weekday": DAY.weekday(), "slot": appointment["slot"]}
+    assert payload("/api/meetings", meeting, token="wrong")[0] == 401
+    status, result = payload("/api/meetings", meeting)
+    assert status == 200 and result["meetings"][0]["slot"] == meeting["slot"]
+    status, calendar = payload(f"/api/schedule?start={DAY}&days=1")
+    assert status == 200 and calendar["meetingSlots"][0]["weekday"] == DAY.weekday()
+    assert payload(f"/api/schedules/{draft['previewId']}/save", {})[0] == 409
+    assert payload("/api/meetings/remove", meeting)[1]["meetings"] == []
 
 
 def test_patient_status_requires_reason_and_survives_sync(root_main):
@@ -677,9 +693,173 @@ def test_patients_export_downloads_the_listed_patients_as_excel(root_main, monke
     assert request("/api/patients/export", {"ids": [chosen[0]["id"]]}, token="wrong")[0] == 401
 
 
+def test_schedule_export_downloads_the_day_shown_as_excel(root_main, monkeypatch):
+    """Schedule tab "Export to Excel" (16 Dec 2026): the selected day as the calendar shows it, audited."""
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    import web_app
+
+    monkeypatch.setattr(web_app, "ProductionSessionLocal", lambda: pytest.fail("Main storage was opened"))
+    shown = [item for item in payload(f"/api/schedule?start={DAY}&days=1")[1]["appointments"]
+             if item["date"] == str(DAY)]
+    assert shown
+    status, content = request("/api/schedule/export", {"date": str(DAY)}, token=KEY)
+    assert status == 200 and content[:2] == b"PK"
+    book = load_workbook(BytesIO(content))
+    assert book.sheetnames == ["Schedule", "Calendar grid"]
+    sheet = book["Schedule"]
+    rows = list(sheet.iter_rows(values_only=True))
+    assert rows[0][0] == f"Schedule for {DAY:%A %d %B %Y}"
+    assert rows[3][:6] == ("Start", "End", "Therapist", "Department", "Child", "Patient ID")
+    listed = [row for row in rows[4:] if row[0]]
+    assert len(listed) == len(shown)
+    assert sorted(row[5] for row in listed) == sorted(item["patientCode"] for item in shown)
+    assert not any("phone" in str(title).lower() for title in rows[3])
+    grid = list(book["Calendar grid"].iter_rows(values_only=True))
+    assert grid[0][0] == "Time" and len(grid) > 2
+    assert all(any(item["patientCode"] in str(cell) for row in grid for cell in row) for item in shown
+               if item["status"] not in {"NEEDS_RESCHEDULING", "CANCELLED_PATIENT", "CANCELLED_OTHER"})
+    with root_main.flow.sessions() as session:
+        audit = session.scalars(select(AuditLog).where(AuditLog.action == "schedule_export")).one()
+    assert audit.entity == f"date:{DAY}" and json.loads(audit.new_value) == {"rows": len(shown)}
+    assert request("/api/schedule/export", {"date": "2026-10-25"}, token=KEY)[0] == 404  # Sunday: nothing booked
+    assert request("/api/schedule/export", {"date": "not-a-date"}, token=KEY)[0] == 400
+    assert request("/api/schedule/export", {"date": str(DAY)}, token="wrong")[0] == 401
+
+
+def test_patient_search_ignores_extra_spaces_in_zoho_names(root_main):
+    """16 Dec 2026: Zoho stores "MUHAMMED AL  AMEEN K" (two spaces); typing one space must still find it."""
+    with root_main.flow.sessions.begin() as session:
+        child = session.scalars(select(Patient).where(Patient.patient_code == "TEST-A")).one()
+        child.name = "MUHAMMED AL  AMEEN K"
+    for typed in ("MUHAMMED AL AMEEN", "muhammed  al   ameen k", "AL AMEEN K"):
+        found = payload(f"/api/patients?q={quote(typed)}")[1]["patients"]
+        assert [item["code"] for item in found] == ["TEST-A"], typed
+    assert payload(f"/api/patients?q={quote('AL AMEEN Z')}")[1]["patients"] == []
+
+
+def test_schedule_export_file_name():
+    from services.schedule_export import schedule_filename
+
+    assert schedule_filename(date(2026, 12, 16)) == "schedule_2026-12-16_Wed.xlsx"
+
+
 def test_patients_export_file_name_is_safe():
     from services.patient_export import export_filename
 
     assert export_filename("active", date(2026, 11, 20)) == "patients_active_2026-11-20.xlsx"
     assert export_filename('all-filtered"/../x', date(2026, 11, 20)) == "patients_all-filtered-x_2026-11-20.xlsx"
     assert export_filename("", date(2026, 11, 20)) == "patients_list_2026-11-20.xlsx"
+
+
+def test_fixed_schedule_routes_use_the_workflow_store_and_never_make_visits(root_main):
+    from datetime import timedelta
+    from services.fixed_schedule import next_monday, today_ist
+
+    status, view = payload("/api/fixed-schedule")
+    assert status == 200 and view["startDate"] == next_monday(today_ist()).isoformat()
+    assert payload("/api/fixed-schedule", token="wrong")[0] == 401
+    doctor, child = view["therapists"][0], view["patients"][0]
+    change = {"action": "add", "locationId": view["locationId"], "startDate": view["startDate"], "weekday": 0,
+              "slot": doctor["sessions"][0], "therapistId": doctor["id"], "patientId": child["id"]}
+    with root_main.flow.sessions() as session:
+        visits = session.scalar(select(func.count(Appointment.id)))
+    assert payload("/api/fixed-schedule/check", change)[0] == 200
+    assert payload("/api/fixed-schedule")[1]["entries"] == []
+    assert payload("/api/fixed-schedule/change", change, token="wrong")[0] == 401
+    assert payload("/api/fixed-schedule/change", change)[0] == 200
+    status, repeated = payload("/api/fixed-schedule/change", change)
+    assert status == 409 and "already" in repeated["error"]
+    past = {**change, "startDate": (today_ist() - timedelta(days=1)).isoformat()}
+    assert payload("/api/fixed-schedule/check", past)[0] == 400
+    assert [e["patientId"] for e in payload("/api/fixed-schedule")[1]["entries"]] == [child["id"]]
+    with root_main.flow.sessions() as session:
+        assert session.scalar(select(func.count(Appointment.id))) == visits
+    status, script = request("/fixed_schedule.js")
+    assert status == 200 and b"fixedSchedule" in script
+
+
+def test_fixed_schedule_suggestions_use_the_workflow_store_and_save_once(root_main, monkeypatch):
+    from services import move_ai
+
+    monkeypatch.setattr(move_ai, "enabled", lambda *_: False)
+    monkeypatch.delenv("MOVE_AI_API_KEY", raising=False)
+    view = payload("/api/fixed-schedule")[1]
+    base = {"locationId": view["locationId"], "startDate": view["startDate"]}
+    found = None
+    for child in view["patients"]:
+        for doctor in view["therapists"]:
+            status, saved = payload("/api/fixed-schedule/change", {
+                **base, "action": "add", "weekday": 0, "slot": doctor["sessions"][0], "therapistId": doctor["id"],
+                "patientId": child["id"]})
+            if status == 200:
+                found = payload("/api/fixed-schedule/suggestions", {**base, "entryId": saved["entryId"]})[1]
+                if any(need["slots"] for need in found["needs"]):
+                    break
+                found = None
+        if found:
+            break
+    slot = next(need["slots"][0] for need in found["needs"] if need["slots"])
+    body = {**base, "entryId": saved["entryId"], "moves": [],
+            "adds": [{key: slot[key] for key in ("departmentId", "therapistId", "weekday", "slot")}]}
+    assert payload("/api/fixed-schedule/accept", body, token="wrong")[0] == 401
+    assert payload("/api/fixed-schedule/together", {**base, "entryId": saved["entryId"]})[0] == 200
+    assert payload("/api/fixed-schedule/accept", body)[0] == 200
+    assert payload("/api/fixed-schedule/accept", body)[0] == 409
+    assert payload("/api/fixed-schedule/suggestions", {**base, "entryId": 99999})[0] == 409
+
+
+def test_holiday_requires_confirmation_before_cancelling_saved_sessions(root_main, monkeypatch):
+    from datetime import timedelta
+    from services import holidays
+    from database.models import AppointmentStatus
+
+    monkeypatch.setattr(holidays, "today_ist", lambda: DAY - timedelta(days=1))
+    body = {"date": DAY.isoformat(), "name": "Closure", "locationId": None}
+    status, preview = payload("/api/holidays", body)
+    assert status == 200 and preview["confirmationRequired"] and preview["sessions"] > 0
+    assert payload("/api/holidays")[1]["holidays"] == []
+    assert payload("/api/holidays", dict(body, confirmCancellation="stale"))[0] == 400
+    assert payload("/api/holidays")[1]["holidays"] == []
+    status, saved = payload("/api/holidays", dict(body, confirmCancellation=preview["key"]))
+    assert status == 200 and saved["holidays"][0]["visits"] == 0
+    with root_main.flow.sessions() as session:
+        assert session.scalar(select(func.count(Appointment.id)).where(
+            Appointment.date == DAY, Appointment.status == AppointmentStatus.CANCELLED_OTHER
+        )) == preview["sessions"]
+
+
+def test_holiday_routes_use_the_workflow_store_and_show_on_the_calendar(root_main):
+    from datetime import timedelta
+    from services.holidays import today_ist
+
+    day = today_ist() + timedelta(days=3)
+    day += timedelta(days=day.weekday() == 6)
+    body = {"date": day.isoformat(), "name": "Holiday", "locationId": None}
+    assert payload("/api/holidays", body, token="wrong")[0] == 401
+    status, saved = payload("/api/holidays", body)
+    assert status == 200 and saved["holidays"][0]["centre"] == "All centres"
+    assert payload("/api/holidays", body)[0] == 400
+    calendar = payload(f"/api/schedule?start={day}&days=1")[1]
+    assert calendar["holidays"] == [{"date": day.isoformat(), "locationId": None, "name": "Holiday"}]
+    assert payload("/api/holidays/remove", {"id": saved["holidays"][0]["id"]})[1]["holidays"] == []
+
+
+def test_fixed_schedule_switch_route_is_protected_and_shown(root_main):
+    view = payload("/api/fixed-schedule")[1]
+    centre = {"locationId": view["locationId"], "on": True}
+    assert not view["inUse"] and len(view["nextDays"]) == 6
+    assert payload("/api/fixed-schedule/switch", centre, token="wrong")[0] == 401
+    status, refused = payload("/api/fixed-schedule/switch", centre)
+    assert status == 409 and "no slots" in refused["error"]
+    doctor, child = view["therapists"][0], view["patients"][0]
+    for day in range(6):
+        assert payload("/api/fixed-schedule/change", {
+            "action": "add", "locationId": view["locationId"], "startDate": view["startDate"], "weekday": day,
+            "slot": doctor["sessions"][0], "therapistId": doctor["id"], "patientId": child["id"]})[0] == 200
+    assert payload("/api/fixed-schedule/switch", centre) == (200, {"on": True})
+    assert payload("/api/fixed-schedule")[1]["inUse"]
+    assert payload("/api/fixed-schedule/switch", {**centre, "on": False})[0] == 200
+    assert not payload("/api/fixed-schedule")[1]["inUse"]

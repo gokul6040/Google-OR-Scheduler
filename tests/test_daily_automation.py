@@ -47,6 +47,18 @@ def test_night_plan_saves_tomorrow_once_and_only_queues_offers(flow):
         assert session.get(FlowSetting, daily_plan.MARKER) is not None
 
 
+def test_night_plan_never_plans_a_day_staff_supplied_even_with_several_such_days(flow):
+    """17 Dec 2026: staff timetables for several days (e.g. Sat, Mon, Tue) are all left alone."""
+    with flow.sessions.begin() as session:
+        session.add(FlowSetting(key=daily_plan.STAFF_DAYS, value='["2026-10-17", "2026-10-19", "2026-10-20"]'))
+        session.add(FlowSetting(key=daily_plan.MARKER, value='{"date": "2026-10-17"}'))  # a different day
+    result = daily_plan.plan_and_save(flow, MONDAY)
+    assert result["status"] == "ALREADY_SAVED" and result["approvedStaffTimetable"]
+    assert counts(flow) == (0, 0)  # nothing planned, nothing offered
+    flow.next_offer_date = lambda: date(2026, 10, 21)  # a day not in the list is planned as usual
+    assert daily_plan.plan_and_save(flow, date(2026, 10, 21))["status"] == "SAVED"
+
+
 def test_saturday_night_run_does_nothing_because_sunday_is_closed(flow):
     flow.next_offer_date = lambda: SUNDAY
     assert daily_plan.plan_and_save(flow, SUNDAY)["status"] == "SKIPPED"

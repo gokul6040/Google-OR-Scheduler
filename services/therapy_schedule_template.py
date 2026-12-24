@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from database.models import AppointmentStatus, Patient
+from database.models import AppointmentStatus, AuditLog, Patient
 from flow_test.models import FlowJob, FlowOffer, FlowSetting
 
 
@@ -20,6 +20,95 @@ PROFILE = "therapy_schedule_v1"
 IST = ZoneInfo("Asia/Kolkata")
 REMINDER_CONTEXT = "*You haven't replied yet. Kindly reply Yes or No to confirm your availability for tomorrow.*"
 PARAMETERS = ("{centre}", "{session_details}", "{therapy_count}", "{message_context}")
+
+
+# The bilingual template with Yes, No and Help buttons (user, 24 Dec 2026: "This is our new template").
+DAILY_PROFILE = "daily_therapy_v2"
+PROFILES = (PROFILE, DAILY_PROFILE)
+DAILY_PARAMETERS = ("{message_note}", "{session_count}", "{sessions_en}", "{session_count}", "{sessions_ml}")
+DAILY_REMINDER = "⚠️ You haven't replied yet. Kindly reply Yes or No to confirm your availability for tomorrow."
+BUTTONS = {PROFILE: ("YES", "NO"), DAILY_PROFILE: ("YES", "NO", "HELP")}
+# Meta's body limit. The approved wording below is used to measure a message and to show staff
+# what the parent sees; Meta sends its own approved copy, whose line breaks may differ slightly.
+BODY_LIMIT = 1024
+DAILY_BODY = """🗓️ *Tomorrow's Therapy Sessions*
+{message_note}
+Scheduled sessions: *{session_count}*
+*{sessions_en}*
+*Will you be able to attend tomorrow's therapy sessions?*
+Select *Yes* if you can attend, *No* if you are unable to attend, or *Help* if you need any assistance regarding your therapy sessions.
+————————————————————
+🗓️ *നാളത്തെ തെറാപ്പി സെഷനുകൾ*
+തെറാപ്പി സെഷനുകളുടെ എണ്ണം: *{session_count}*
+*{sessions_ml}*
+*നാളത്തെ തെറാപ്പി സെഷനുകളിൽ പങ്കെടുക്കാൻ സാധിക്കുമോ?*
+പങ്കെടുക്കാൻ സാധിക്കുമെങ്കിൽ *വരും*, പങ്കെടുക്കാൻ സാധിക്കില്ലെങ്കിൽ *വരില്ല*, തെറാപ്പി സെഷനുകളുമായി ബന്ധപ്പെട്ട് എന്തെങ്കിലും സഹായം ആവശ്യമുണ്ടെങ്കിൽ *സഹായം* തിരഞ്ഞെടുക്കുക."""
+
+
+# Button names as approved in Meta; also used for a same-day message sent inside an open chat.
+DAILY_TITLES = {"YES": "Yes / വരും", "NO": "No / വരില്ല", "HELP": "Help / സഹായം"}
+# What the parent gets after pressing a button (user's wording, 24 Dec 2026).
+DAILY_REPLIES = {
+    "YES": """Thank you for your response.
+
+Kindly arrive 15 minutes before your scheduled therapy session.
+
+മറുപടിക്ക് നന്ദി.
+
+ദയവായി തെറാപ്പി സെഷന്റെ നിശ്ചിത സമയത്തിന് 15 മിനിറ്റ് മുമ്പ് എത്തിച്ചേരുക.""",
+    "NO": """Thank you for your response.
+
+Your therapy sessions for tomorrow have been cancelled. Details regarding upcoming sessions will be communicated later.
+
+മറുപടിക്ക് നന്ദി.
+
+നാളത്തെ തെറാപ്പി സെഷനുകൾ റദ്ദാക്കിയിരിക്കുന്നു. തുടർന്നുള്ള തെറാപ്പി സെഷനുകളെ സംബന്ധിച്ച വിവരങ്ങൾ പിന്നീട് അറിയിക്കുന്നതാണ്.""",
+    "HELP": """Thank you for your response.
+
+A member of our team will contact you shortly to assist you with any queries regarding your therapy sessions.
+
+മറുപടിക്ക് നന്ദി.
+
+തെറാപ്പി സെഷനുകളുമായി ബന്ധപ്പെട്ട നിങ്ങളുടെ സംശയങ്ങൾക്കും ആവശ്യങ്ങൾക്കും സഹായം നൽകുന്നതിനായി ഞങ്ങളുടെ സ്റ്റാഫ് ഉടൻ തന്നെ നിങ്ങളുമായി ബന്ധപ്പെടുന്നതാണ്.""",
+}
+
+
+def reply_text(session: Session, token: str, action: str) -> str | None:
+    """The approved answer to a button on the bilingual message; None for any other message."""
+    key = hashlib.sha256(f"offer:{token}".encode()).hexdigest()
+    payload = session.scalar(select(FlowJob.payload).where(FlowJob.event_key == key))
+    text = DAILY_REPLIES.get("NO" if action == "DAY" else action)
+    if text is None or payload is None or json.loads(payload).get("template_profile") != DAILY_PROFILE:
+        return None
+    return text
+
+
+def daily_fields(sessions: Iterable[tuple[str, time, time]], malayalam: dict[str, str]) -> dict[str, str]:
+    """The five values of the bilingual template; a therapy without a checked Malayalam name stays in English."""
+    rows = [(" ".join(therapy.split()), clock_label(start), clock_label(end)) for therapy, start, end in sessions]
+    if not rows:
+        raise ValueError("The therapy template requires at least one scheduled session")
+
+    def listed(name) -> str:
+        return " ".join(f"🟪{name(therapy)}: {start} to {end}" for therapy, start, end in rows)
+
+    fields = {"message_note": ".", "session_count": str(len(rows)), "sessions_en": listed(lambda name: name),
+              "sessions_ml": listed(lambda name: malayalam.get(name, name))}
+    if len(DAILY_BODY.format_map({**fields, "message_note": DAILY_REMINDER})) > BODY_LIMIT:
+        # A long day: leave out the word "Session" so the whole message still fits.
+        fields["sessions_en"] = listed(lambda name: name.removesuffix(" Session"))
+        fields["sessions_ml"] = listed(lambda name: malayalam.get(name, name).removesuffix(" സെഷൻ").removesuffix(" Session"))
+    return fields
+
+
+def message_preview(payload: dict) -> str | None:
+    """The bilingual message as the parent sees it; None for any other message."""
+    if payload.get("template_profile") != DAILY_PROFILE or payload.get("session_override"):
+        return None
+    try:
+        return DAILY_BODY.format_map(payload["fields"])
+    except KeyError:
+        return None
 
 
 def clock_label(value: time) -> str:
@@ -45,7 +134,7 @@ def template_fields(sessions: Iterable[tuple[str, time, time]]) -> dict[str, str
 def uses_daily_template(flow: Any) -> bool:
     transport = getattr(flow, "transport", None)
     return (transport is not None and getattr(transport, "mode", None) == "template"
-            and getattr(transport, "profile", "legacy") == PROFILE)
+            and getattr(transport, "profile", "legacy") in PROFILES)
 
 
 def scheduled_template_enabled(flow: Any) -> bool:
@@ -71,7 +160,7 @@ def staff_addition_auto_offer(flow: Any, target: date) -> bool:
 
 def schedule_initial_job(flow: Any, job: FlowJob, payload: dict, target: date) -> None:
     """Hold saved tomorrow offers until OFFER_SEND_TIME (11:00) on the preceding IST day."""
-    payload["template_profile"] = PROFILE
+    payload["template_profile"] = getattr(getattr(flow, "transport", None), "profile", PROFILE)
     if scheduled_template_enabled(flow):
         send_at = datetime.combine(target - timedelta(days=1), OFFER_SEND_TIME, tzinfo=IST)
         payload.update(template_timed=True, not_before=send_at.timestamp())
@@ -150,7 +239,7 @@ def queue_daily_reminders(flow: Any) -> int:
             if reminder_at is None or now < reminder_at:
                 continue  # Not due yet (checked again on a later tick), or too late.
             payload = json.loads(original.payload)
-            if (payload.get("template_profile") != PROFILE or payload.get("reminder")
+            if (payload.get("template_profile") != flow.transport.profile or payload.get("reminder")
                     or payload.get("fields", {}).get("date") != target.isoformat()
                     or payload.get("recipient") != offer.recipient
                     or (contacts is not None and contacts.get(offer.patient_code) != offer.recipient)
@@ -165,12 +254,16 @@ def queue_daily_reminders(flow: Any) -> int:
             if not items or any(item.date != target or item.status != AppointmentStatus.PENDING_CONFIRMATION
                                 for item in items):
                 continue
+            # "You haven't replied yet" would be wrong for a parent who pressed Help.
+            if session.scalar(select(AuditLog.id).where(AuditLog.entity == f"offer:{offer.token}",
+                                                        AuditLog.action == "flow_reply_help").limit(1)) is not None:
+                continue
             event = f"reminder:{offer.token}:{target.isoformat()}"
             key = hashlib.sha256(event.encode()).hexdigest()
             if session.scalar(select(FlowJob.id).where(FlowJob.event_key == key)) is not None:
                 continue
             payload.update(reminder=True, template_timed=True, not_before=reminder_at.timestamp())
-            payload["fields"]["message_context"] = REMINDER_CONTEXT
+            payload["fields"].update(message_context=REMINDER_CONTEXT, message_note=DAILY_REMINDER)
             job = flow._job(session, event, "OFFER", payload)
             job.deadline_at = offer.expires_at
             flow._audit(session, "flow_template_reminder_queued", f"offer:{offer.token}")
@@ -182,10 +275,10 @@ def prepare_template_job(flow: Any, session: Session, job: FlowJob, payload: dic
     """Recheck timing and response state immediately before a network send."""
     from services.whatsapp_service import WhatsAppConfigurationError
 
-    if payload.get("template_profile") != PROFILE:
+    if payload.get("template_profile") not in PROFILES:
         return True
-    if not uses_daily_template(flow):
-        raise WhatsAppConfigurationError("This offer requires the therapy_schedule_v1 template profile")
+    if not uses_daily_template(flow) or flow.transport.profile != payload["template_profile"]:
+        raise WhatsAppConfigurationError(f"This offer requires the {payload['template_profile']} template profile")
     if payload.get("template_timed") and not scheduled_template_enabled(flow):
         job.status, job.error = "WAITING_FOR_ENABLE", "The timed therapy-template workflow is disabled"
         return False

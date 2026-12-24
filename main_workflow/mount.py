@@ -147,7 +147,9 @@ def close() -> None:
 def workspace_html() -> str:
     shell = (ROOT.parent / "web/index.html").read_text(encoding="utf-8")
     for before, after in (("/styles.css", "/workflow/shared.css"), ("/app.js", "/workflow/shared.js"),
-                          ("/whatsapp_controls.js", "/workflow/whatsapp_controls.js")):
+                          ("/whatsapp_controls.js", "/workflow/whatsapp_controls.js"),
+                          ("/visit_move.js", "/workflow/visit_move.js"),
+                          ("/fixed_schedule.js", "/workflow/fixed_schedule.js")):
         shell = shell.replace(f'"{before}"', f'"{after}"')
     shell = shell.replace("</head>", '<link rel="stylesheet" href="/workflow/workspace.css"></head>')
     return shell.replace('<script src="/workflow/shared.js"',
@@ -195,6 +197,8 @@ def dispatch(request: Any, *, prefix: str = "/workflow") -> None:
         return
     assets = {"/workflow/shared.js": ROOT.parent / "web/app.js",
               "/workflow/whatsapp_controls.js": ROOT.parent / "web/whatsapp_controls.js",
+              "/workflow/visit_move.js": ROOT.parent / "web/visit_move.js",
+              "/workflow/fixed_schedule.js": ROOT.parent / "web/fixed_schedule.js",
               "/workflow/shared.css": ROOT.parent / "web/styles.css",
               "/workflow/workspace.css": ROOT.parent / "flow_test/web/workspace.css",
               "/workflow/workspace.js": ROOT / "workspace.js"}
@@ -346,7 +350,7 @@ def dispatch_root(request: Any) -> bool:
         shell = shell.replace("</head>", '<link rel="stylesheet" href="/main-workspace.css"></head>')
         shell = shell.replace('<script src="/app.js"',
             '<script src="/main-workflow-config.js" defer></script><script src="/main-workspace.js" defer></script><script src="/app.js"')
-        for name in ("styles.css", "app.js", "whatsapp_controls.js"):
+        for name in ("styles.css", "app.js", "whatsapp_controls.js", "visit_move.js", "fixed_schedule.js"):
             revision = (ROOT.parent / "web" / name).stat().st_mtime_ns
             shell = shell.replace(f'"/{name}"', f'"/{name}?v={revision}"')
         request.send_html(shell)

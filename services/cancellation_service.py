@@ -43,14 +43,22 @@ def cancel_saved_visit(session: Session, appointment_id: int, *, scope: str, rea
         session.add(AuditLog(action="staff_appointment_cancelled", entity=f"appointment:{item.id}",
                              user=actor, old_value=old, new_value=json.dumps({
                                  "status": item.status.value, "reason": reason.strip(), "scope": scope})))
+    close_cancelled_offers(session, changed, flow)
+    session.flush()
+    return {"appointments": items, "cancelledIds": [item.id for item in changed],
+            "alreadyCancelled": not changed, "scope": scope}
+
+
+def close_cancelled_offers(session: Session, changed: list[Appointment], flow: Any) -> None:
+    """Withdraw affected offers and reminders once per cancellation batch."""
     if changed and flow is not None:
         from flow_test.models import FlowJob, FlowOffer
         changed_ids = {item.id for item in changed}
         from database.models import Patient
-        patient = session.get(Patient, appointment.patient_id)
+        codes = select(Patient.patient_code).where(Patient.id.in_({v.patient_id for v in changed}))
         tokens = set()
         for offer in session.scalars(select(FlowOffer).where(
-                FlowOffer.patient_code == patient.patient_code,
+                FlowOffer.patient_code.in_(codes),
                 FlowOffer.state.in_(("PENDING", "CONFIRMED", "EXPIRED")))):
             ids = set(json.loads(offer.appointment_ids))
             if not ids.intersection(changed_ids):
@@ -61,7 +69,7 @@ def cancel_saved_visit(session: Session, appointment_id: int, *, scope: str, rea
                 Appointment.id.in_(ids - changed_ids), Appointment.status == AppointmentStatus.PENDING_CONFIRMATION))
             if remaining:
                 flow._job_warning(session, f"staff-cancel:{offer.token}", "Visit changed — review remaining sessions",
-                                  "The old offer was closed after staff cancelled part of the visit. Confirm or re-offer the remaining sessions with the family.", patient.patient_code)
+                                  "The old offer was closed after staff cancelled part of the visit. Confirm or re-offer the remaining sessions with the family.", offer.patient_code)
         jobs = session.scalars(select(FlowJob).where(
             FlowJob.kind.in_(("OFFER", "TEXT")),
             FlowJob.status.notin_(("SENT", "SIMULATED", "DONE", "OBSOLETE")))) if tokens else ()
@@ -69,9 +77,6 @@ def cancel_saved_visit(session: Session, appointment_id: int, *, scope: str, rea
             if json.loads(job.payload).get("token") in tokens:
                 job.status, job.error = "OBSOLETE", "Staff cancelled a session covered by this offer."
                 job.next_attempt_at = job.locked_until = job.locked_by = None
-    session.flush()
-    return {"appointments": items, "cancelledIds": [item.id for item in changed],
-            "alreadyCancelled": not changed, "scope": scope}
 
 
 def cancel_patient_appointment(session, appointment):

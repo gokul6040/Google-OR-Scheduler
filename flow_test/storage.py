@@ -6,7 +6,7 @@ from sqlalchemy.engine import Engine, make_url
 from config import DATABASE_URL
 from database.db import Base
 from database.models import (
-    AdminBookingDecision, AdminSlotReservation, Appointment, AuditLog, Department,
+    AdminBookingDecision, AdminSlotReservation, Appointment, AuditLog, CentreMeeting, Department,
     Location, ParentAvailabilityResponse, Patient, PatientAbsence,
     PatientAvailability, Therapist, TherapistAbsence, TherapistAvailability,
     TreatmentRequirement,
@@ -70,7 +70,7 @@ def initialize_test_tables(engine: Engine, schema: str | None = None) -> None:
     existing = set(inspector.get_table_names(schema=schema))
     if existing and "flow_test_settings" not in existing:
         raise ValueError("Refusing to initialize test storage without the flow-test marker")
-    unexpected = existing - {table.name for table in TEST_TABLES}
+    unexpected = existing - {table.name for table in TEST_TABLES} - {CentreMeeting.__tablename__}
     if unexpected:
         raise ValueError("Test namespace contains unrelated tables; initialization stopped")
     # A transaction ensures a failed PostgreSQL DDL batch leaves no partial set.

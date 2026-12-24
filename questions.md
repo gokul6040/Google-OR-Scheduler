@@ -21,6 +21,17 @@ This file contains only decisions that still need management confirmation. When 
 
 2. **Confirmed appointment changes:** May the system move a confirmed appointment automatically when filling a cancellation, or must it always ask an administrator/family first? Recommended: always require approval.
 
+## Fixed Schedule decisions
+
+23. **Two names in one slot:** The weekly sheets sometimes show two children in one slot. Do they
+    share the session, alternate weeks, or is one of them old? Until decided, a slot holds one child.
+24. **Sheet and Zoho differ:** When the weekly sheet and the Zoho plan disagree, which is right?
+    Until decided, the slot can be saved and is marked for staff review.
+25. **Who may change the timetable:** Any signed-in admin, or only named staff for each centre? Until
+    decided, every admin can.
+26. **Next centre after Calicut:** Which centre follows, and who fills in its timetable?
+27. **WhatsApp number:** Will every centre send from the same WhatsApp number?
+
 ## Absence and manual-change decisions
 
 13. **Manual lock duration:** Should an administrator's manual change remain locked until explicitly unlocked? Recommended: yes.

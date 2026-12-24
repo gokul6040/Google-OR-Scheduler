@@ -7,12 +7,12 @@ import json
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import sessionmaker
 
 from database.models import Appointment, Patient, Therapist, TreatmentRequirement
-from database.repository import _plan_end_date
-from flow_test.models import FlowJob, FlowOffer, FlowSetting
+from database.repository import ACTIVE_SCHEDULE_STATUSES, _plan_end_date
+from flow_test.models import FlowJob, FlowOffer, FlowOfferAppointment, FlowSetting
 from flow_test.performance_schema import SOURCE_VERSION_KEY, source_version_for
 from flow_test.zoho_import import CHECKPOINT_KEY, SOURCE_TIMEZONES, TIMEZONE_KEY, checkpoint_time, put_setting
 from services.thanal_consultant_import import (MAP_KEY, bound_therapy_ids, merge_same_name_therapies,
@@ -210,9 +210,15 @@ def apply_snapshot(flow: Any, reports: dict, *, window: dict) -> dict:
         identities = json.loads(identity.value) if identity else {}
         regs = data["registrations"]["records"]
         # Preserve all registrations as source data, not as automatically active patients.
+        # A Registration ID changed in Zoho (16 Dec 2026) is a staff alert for that child only;
+        # the rest of the refresh carries on and the child keeps their current schedule.
+        identity_held = set()
         for reg in regs:
             if reg["id"] in identities and identities[reg["id"]] != reg["code"]:
-                raise ValueError("Changing a linked registration code requires identity review")
+                identity_held.update((reg["code"], identities[reg["id"]]))
+                flow._job_warning(session, "thanal-identity:" + reg["id"], "Registration ID changed in Zoho",
+                                  f"Zoho now shows {reg['code']} for the child linked to {identities[reg['id']]}. "
+                                  "Their plan was not updated and they get no new bookings until the ID is confirmed in Zoho.", identities[reg["id"]])
         prior = session.get(FlowSetting, "zoho_test_scenario")
         old_scenario = json.loads(prior.value) if prior else {"patients": []}
         roster = []
@@ -220,8 +226,13 @@ def apply_snapshot(flow: Any, reports: dict, *, window: dict) -> dict:
         for patient_data in data["patients"]:
             reg, plan_id = patient_data["registration"], patient_data["plan_id"]
             code = reg["code"]
+            if code in identity_held:
+                continue
             if any(rid != reg["id"] and old_code == code for rid, old_code in identities.items()):
-                raise ValueError("Registration code is already bound to another Creator record")
+                identity_held.add(code)
+                flow._job_warning(session, "thanal-identity-dup:" + reg["id"], "Registration ID used twice in Zoho",
+                                  f"{code} belongs to another Zoho registration already. This plan was not updated.", code)
+                continue
             patient = local_patients.get(code)
             if patient is None:
                 eligible = bool(reg["phone"]) and all(
@@ -232,19 +243,32 @@ def apply_snapshot(flow: Any, reports: dict, *, window: dict) -> dict:
                 local_patients[code] = patient
             patient.name = reg["name"]  # Preserve staff-controlled scheduling eligibility.
             identities[reg["id"]] = code
+            # "Reserve anyway" bookings outside the plan get an app-only placeholder line (inactive,
+            # no Zoho plan, never demand). It is not a Zoho prescription, so the refresh leaves it alone
+            # (17 Dec 2026: such lines had stopped the whole refresh).
             existing = list(session.scalars(select(TreatmentRequirement).where(
-                TreatmentRequirement.patient_id == patient.id)))
+                TreatmentRequirement.patient_id == patient.id,
+                or_(TreatmentRequirement.source_status.is_(None),
+                    TreatmentRequirement.source_status != "ADMIN_RESERVATION_ONLY"))))
             if any(r.source_plan_id is None for r in existing):
                 raise ValueError("Existing unbound prescriptions need course identity review")
-            desired = set()
+            desired, replaced = set(), set()
             for order, therapy in enumerate(patient_data["therapies"]):
                 dept = bindings["therapies"][therapy["therapy_id"]]["local_id"]
                 branch = bindings["branches"][patient_data["branch_id"]]["local_id"]
                 doctor = doctors["ZC-" + therapy["consultant_id"]]
-                req = next((r for r in existing if r.source_plan_id == plan_id and r.department_id == dept), None)
+                lines = [r for r in existing if r.source_plan_id == plan_id and r.department_id == dept]
+                same = [r for r in lines if r.assigned_therapist_id == doctor.id and r.location_id == branch]
+                req = (next((r for r in same if r.active), None) or next((r for r in lines if r.active), None)
+                       or (same[0] if same else lines[0] if lines else None))
+                changed_from = None
                 if req and (req.assigned_therapist_id != doctor.id or req.location_id != branch):
                     if session.scalar(select(Appointment.id).where(Appointment.treatment_requirement_id == req.id).limit(1)):
-                        raise ValueError("A booked plan's doctor or centre changed; staff review required")
+                        # Doctor or centre changed on a booked plan (16 Dec 2026): never stop the refresh.
+                        # Booked history stays valid on the old line; a new line carries the change.
+                        changed_from, req = req, (same[0] if same else None)
+                        changed_from.active = False
+                        replaced.add(changed_from.id)
                 if req is None:
                     req = TreatmentRequirement(patient_id=patient.id, source_plan_id=plan_id, department_id=dept)
                     session.add(req)
@@ -260,7 +284,12 @@ def apply_snapshot(flow: Any, reports: dict, *, window: dict) -> dict:
                 req.plan_start_date, req.source_status = req.plan_added_at.date(), None
                 session.flush()
                 desired.add(req.id)
+                if changed_from is not None:
+                    _follow_plan_change(flow, session, code, changed_from, req)
             for req in existing:
+                if req.id in replaced:
+                    req.active = False
+                    continue
                 if req.id not in desired:
                     req.active = False  # History/bookings remain pinned to the original prescription.
                     if session.scalar(select(Appointment.id).where(Appointment.treatment_requirement_id == req.id).limit(1)):
@@ -309,7 +338,7 @@ def apply_snapshot(flow: Any, reports: dict, *, window: dict) -> dict:
             if reg and reg["phone"]:
                 item["phone"] = reg["phone"]
             roster.append(item)
-        quarantined = set(held)
+        quarantined = set(held) | identity_held
         missing_codes = {p["code"] for p in old_scenario["patients"]} - imported - issue_codes
         quarantined |= missing_codes
         for code in missing_codes:
@@ -388,3 +417,56 @@ def apply_snapshot(flow: Any, reports: dict, *, window: dict) -> dict:
         flow._audit(session, "thanal_daily_source_sync", "source:thanal/eic")
     flow.use_source_contacts(scenario)
     return result
+
+def _follow_plan_change(flow: Any, session, code: str, old: TreatmentRequirement, new: TreatmentRequirement) -> None:
+    """Saved visits from tomorrow follow a doctor change in Zoho; past and today's stay as history.
+
+    A visit moves to the new doctor when they are active, working that session and free at that
+    clock time; otherwise it stays with the old doctor and staff are asked to rebook it. A centre
+    change never moves a visit by itself. Open offers are refreshed so replies still match (the
+    parent's message names no doctor). One note per change.
+    """
+    from flow_test.service import FlowTest
+    from scheduling.slot_config import slot_def
+    from services.shift_service import load_shift_context
+
+    tomorrow = flow.next_offer_date()  # Tomorrow in Asia/Kolkata, the day the night plan saves next.
+    old_doctor, new_doctor = session.get(Therapist, old.assigned_therapist_id), session.get(Therapist, new.assigned_therapist_id)
+    centre_changed = old.location_id != new.location_id
+    future = list(session.scalars(select(Appointment).where(
+        Appointment.treatment_requirement_id == old.id, Appointment.date >= tomorrow,
+        Appointment.status.in_(ACTIVE_SCHEDULE_STATUSES)).order_by(Appointment.date, Appointment.slot_index)))
+    works = set(load_shift_context(session).therapist_sessions(new_doctor.id, new_doctor.location_id)) if future else set()
+
+    def free(item: Appointment) -> bool:
+        start, end = slot_def(item.slot_index).start_time, slot_def(item.slot_index).end_time
+        return not any(slot_def(other.slot_index).start_time < end and start < slot_def(other.slot_index).end_time
+                       for other in session.scalars(select(Appointment).where(
+                           Appointment.therapist_id == new_doctor.id, Appointment.date == item.date,
+                           Appointment.status.in_(ACTIVE_SCHEDULE_STATUSES), Appointment.id != item.id)))
+
+    moved, left = [], []
+    for item in future:
+        if (not centre_changed and new_doctor.active and item.location_id == new_doctor.location_id
+                and item.slot_index in works and free(item)):
+            item.therapist_id, item.treatment_requirement_id = new_doctor.id, new.id
+            moved.append(item)
+        else:
+            left.append(item)
+    session.flush()
+    if moved:
+        tokens = set(session.scalars(select(FlowOfferAppointment.token).where(
+            FlowOfferAppointment.appointment_id.in_([item.id for item in moved]))))
+        for offer in session.scalars(select(FlowOffer).where(FlowOffer.token.in_(tokens))) if tokens else []:
+            items = list(session.scalars(select(Appointment).where(
+                Appointment.id.in_(json.loads(offer.appointment_ids)))))
+            offer.snapshot = FlowTest._snapshot(items)
+    what = "Centre" if centre_changed else "Doctor"
+    change = (f"{old_doctor.name if old_doctor else '?'} → {new_doctor.name}" if not centre_changed
+              else "a new centre (" + new_doctor.name + ")")
+    text = (f"{what} changed in Zoho for {code}: {change} from {tomorrow:%a %d %b}. "
+            f"{len(moved)} saved visit(s) moved, {len(left)} need rebooking")
+    if left:
+        text += ": " + ", ".join(f"{item.date:%a %d %b} {slot_def(item.slot_index).start_time:%I:%M %p}".replace(" 0", " ")
+                                 for item in left[:10])
+    flow._job_warning(session, f"thanal-plan-change:{old.id}", f"{what} changed in Zoho", text + ".", code)

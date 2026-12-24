@@ -84,7 +84,9 @@ def finalise_unanswered(flow: "FlowTest", session: Session, target: date, *, dry
     assumed = 0
     offers = offers_on(session, target, ("PENDING", "EXPIRED"))
     if not offers:
-        return 0
+        # A day with no offers at all (e.g. a staff timetable saved by hand) still gets its
+        # never-messaged visits confirmed when the "push unsent as scheduled" switch is on.
+        return _finalise_unsent(flow, session, target, dry_run=dry_run)
     inbound = list(session.scalars(select(FlowJob).where(FlowJob.kind == "INBOUND",
         FlowJob.created_at >= min(o.created_at for o in offers))))
     inbound_by_parent = {}

@@ -115,13 +115,13 @@ window.therapyWhatsapp = (() => {
   }
 
   let replyPage = 1;
-  let attentionPage = 1, attentionQuery = '', attentionType = 'all', replyQuery = '';
+  let attentionPage = 1, attentionQuery = '', attentionType = 'all', replyQuery = '', replyType = 'all';
+  const REPLY_TYPES = [['all','All replies'],['help','Help'],['yes','Yes'],['no','No'],['waiting','Awaiting reply'],['other','Other']];
   function operationsBody(data, patients = []) {
     const names = new Map(patients.map(p => [p.code, p.name]));
     const patient = code => `<strong>${esc(names.get(code) || code || 'Unmatched message')}</strong>${names.has(code) ? `<small>${esc(code)}</small>` : ''}`;
     const matchesPatient = (code, query) => `${code || ''} ${names.get(code) || ''}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
-    // Thanal's message has Yes/No buttons only, so typed Help/Reschedule requests sit in "Other requests".
-    const kind = item => /whatsapp|deliver|unmatched message/i.test(item.reason) ? 'messages' : 'other';
+    const kind = item => /requested help/i.test(item.reason) ? 'help' : /whatsapp|deliver|unmatched message/i.test(item.reason) ? 'messages' : 'other';
     const inbox = data.inbox.filter(item => !item.resolved && matchesPatient(item.patient, attentionQuery) && (attentionType === 'all' || kind(item) === attentionType));
     const issues = data.offers.filter(o => matchesPatient(o.patient, attentionQuery) && ['all','messages'].includes(attentionType) && !['CLOSED','DECLINED'].includes(o.state) &&
       (['FAILED','UNKNOWN','NEEDS_ATTENTION','BLOCKED','WAITING_FOR_CONTACT'].includes(o.send_status) || o.delivery === 'failed'));
@@ -144,7 +144,10 @@ window.therapyWhatsapp = (() => {
       if (o.send_status !== 'SENT' && !(preview(data) && o.send_status === 'SIMULATED')) return 'Not sent yet';
       return 'Awaiting reply';
     };
-    const offers = [...data.offers].reverse().filter(o => matchesPatient(o.patient, replyQuery));
+    const replyKind = o => ({Yes:'yes', No:'no', Declined:'no', 'Help requested':'help', 'Awaiting reply':'waiting'}[replyLabel(o)] || 'other');
+    const found = [...data.offers].reverse().filter(o => matchesPatient(o.patient, replyQuery));
+    const replyCount = type => type === 'all' ? found.length : found.filter(o => replyKind(o) === type).length;
+    const offers = found.filter(o => replyType === 'all' || replyKind(o) === replyType);
     const pageCount = Math.max(1, Math.ceil(offers.length / 10));
     replyPage = Math.min(replyPage, pageCount);
     const selected = offers.slice((replyPage - 1) * 10, replyPage * 10);
@@ -153,15 +156,15 @@ window.therapyWhatsapp = (() => {
       const times = [...new Set(items.map(a => a.time))].join(', ') || 'Time unavailable';
       const therapies = [...new Set(items.map(a => a.therapy))].join(', ');
       const text = replyLabel(o);
-      const tone = ['No','Declined'].includes(text) ? 'wa-reply-no' : text === 'Yes' ? 'wa-reply-yes' : '';
+      const tone = ['No','Declined'].includes(text) ? 'wa-reply-no' : text === 'Yes' ? 'wa-reply-yes' : text === 'Help requested' ? 'wa-reply-help' : '';
       return [patient(o.patient),`${esc(times)}<small>${esc(therapies)}</small>`,`<span class="${tone}">${esc(text)}</span>`, `<details class="wa-reply-detail" data-wa-detail="reply-${esc(o.token)}"><summary>View details</summary>${offerCard(o,data,'reply')}</details>`];
     });
     const attentionPages = Math.max(1, Math.ceil(attention.length / 5));
     attentionPage = Math.min(attentionPage, attentionPages);
     const filterField = (key, title, value) => `<label>${title}<input type="search" data-wa-filter="${key}" placeholder="Search patient name or ID" value="${esc(value)}" maxlength="254" autocomplete="off"></label>`;
     const pagination = (page, pages, key, count) => pages > 1 ? `<div class="wa-reply-pagination"><span>Page ${page} of ${pages} · ${count} items</span><button type="button" class="secondary-button compact-button" data-wa-${key}-page="${page-1}" ${page === 1 ? 'disabled' : ''}>Previous</button><button type="button" class="secondary-button compact-button" data-wa-${key}-page="${page+1}" ${page === pages ? 'disabled' : ''}>Next</button></div>` : '';
-    return `<section class="wa-followup-section" aria-labelledby="waAttentionTitle"><div class="wa-section-heading"><h3 id="waAttentionTitle">Needs attention</h3><span class="soft-pill">${attention.length}</span></div><p class="fine-print">Open requests across all dates, plus delivery issues for the selected day.</p>${data.messaging_paused || preview(data) ? '<p class="wa-followup-mode">WhatsApp is off. Saved offers remain queued.</p>' : ''}<div class="wa-followup-filters">${filterField('attentionQuery','Patient name or ID',attentionQuery)}<label>Request type<select data-wa-filter="attentionType">${[['all','All requests'],['messages','Message issues'],['unsubscribed','Unsubscribed'],['other','Other requests']].map(([value,title]) => `<option value="${value}" ${attentionType === value ? 'selected' : ''}>${title}</option>`).join('')}</select></label></div>${attention.slice((attentionPage-1)*5,attentionPage*5).join('') || `<p class="wa-followup-empty">${attentionQuery.trim() || attentionType !== 'all' ? 'No items match these filters.' : 'Nothing needs your attention.'}</p>`}${pagination(attentionPage,attentionPages,'attention',attention.length)}</section>
-      <section class="wa-followup-section" aria-labelledby="waRepliesTitle"><div class="wa-section-heading"><h3 id="waRepliesTitle">Parent replies</h3><span class="soft-pill">${offers.length}</span></div><div class="wa-followup-filters">${filterField('replyQuery','Patient name or ID',replyQuery)}</div>${offers.length ? table(['Patient','Appointment time','Reply',''],replyRows,'wa-replies-table') : `<p class="wa-followup-empty">${replyQuery.trim() ? 'No replies match this patient name or ID.' : 'No parent replies or offers for this date.'}</p>`}${pagination(replyPage,pageCount,'reply',offers.length)}</section>
+    return `<section class="wa-followup-section" aria-labelledby="waAttentionTitle"><div class="wa-section-heading"><h3 id="waAttentionTitle">Needs attention</h3><span class="soft-pill">${attention.length}</span></div><p class="fine-print">Open requests across all dates, plus delivery issues for the selected day.</p>${data.messaging_paused || preview(data) ? '<p class="wa-followup-mode">WhatsApp is off. Saved offers remain queued.</p>' : ''}<div class="wa-followup-filters">${filterField('attentionQuery','Patient name or ID',attentionQuery)}<label>Request type<select data-wa-filter="attentionType">${[['all','All requests'],['help','Help requests'],['messages','Message issues'],['unsubscribed','Unsubscribed'],['other','Other requests']].map(([value,title]) => `<option value="${value}" ${attentionType === value ? 'selected' : ''}>${title}</option>`).join('')}</select></label></div>${attention.slice((attentionPage-1)*5,attentionPage*5).join('') || `<p class="wa-followup-empty">${attentionQuery.trim() || attentionType !== 'all' ? 'No items match these filters.' : 'Nothing needs your attention.'}</p>`}${pagination(attentionPage,attentionPages,'attention',attention.length)}</section>
+      <section class="wa-followup-section" aria-labelledby="waRepliesTitle"><div class="wa-section-heading"><h3 id="waRepliesTitle">Parent replies</h3><span class="soft-pill">${offers.length}</span></div><div class="wa-followup-filters">${filterField('replyQuery','Patient name or ID',replyQuery)}<label>Reply<select data-wa-filter="replyType">${REPLY_TYPES.map(([value,title]) => `<option value="${value}" ${replyType === value ? 'selected' : ''}>${title} (${replyCount(value)})</option>`).join('')}</select></label></div>${offers.length ? table(['Patient','Appointment time','Reply',''],replyRows,'wa-replies-table') : `<p class="wa-followup-empty">${replyQuery.trim() || replyType !== 'all' ? 'No replies match these filters.' : 'No parent replies or offers for this date.'}</p>`}${pagination(replyPage,pageCount,'reply',offers.length)}</section>
       <details class="wa-detail wa-followup-details" data-wa-detail="history"><summary>View details</summary><h4>Message history</h4>${table(['Type','Status','Delivery / issue'],data.jobs.map(j => [esc(label(j.kind)),esc(label(j.status)),esc(j.error || j.delivery || 'Not reported')]))}<h4>Resolved requests</h4>${data.inbox.filter(i => i.resolved).map(i => `<p>${esc(i.patient || 'Unmatched message')} · ${esc(i.reason)}</p>`).join('') || '<p class="fine-print">No resolved requests.</p>'}${data.messaging_paused ? action('Process received replies','process-inbound') : ''}${data.sending_paused ? action('Resume after configuration fix','resume-sending') : ''}</details>`;
   }
 
@@ -212,6 +215,7 @@ window.therapyWhatsapp = (() => {
       if (field.dataset.waFilter === 'attentionQuery') { attentionQuery = field.value; attentionPage = 1; }
       else if (field.dataset.waFilter === 'attentionType') { attentionType = field.value; attentionPage = 1; }
       else if (field.dataset.waFilter === 'replyQuery') { replyQuery = field.value; replyPage = 1; }
+      else if (field.dataset.waFilter === 'replyType') { replyType = field.value; replyPage = 1; }
       else return;
       operationsController.redraw();
     };
@@ -219,6 +223,46 @@ window.therapyWhatsapp = (() => {
     panel.querySelector('.wa-body').addEventListener('change', event => { if (event.target.tagName === 'SELECT') updateFilter(event); });
     date.onchange = () => { if (date.value) { operationsDate = date.value; replyPage = 1; attentionPage = 1; operationsController.refresh(); } };
     panel.querySelector('[data-wa-refresh]').onclick = () => operationsController.refresh();
+    mountTherapyNames(panel.querySelector('.panel-body'), options, notice);
+  }
+
+  // Malayalam therapy names: converted once and used in every later message; staff can correct one.
+  function mountTherapyNames(parent, options, notice) {
+    const box = document.createElement('details');
+    box.className = 'wa-detail wa-names';
+    box.innerHTML = '<summary>Malayalam therapy names</summary><div data-wa-names>Loading…</div>';
+    parent.append(box);
+    const body = box.querySelector('[data-wa-names]');
+    let data = null;
+    const paint = () => {
+      const missing = data.therapies.some(item => item.missing);
+      body.innerHTML = `<p class="fine-print">Each name is converted once and used in every message. New therapies are converted automatically at 2 AM. You can correct a name here.</p>
+        ${missing ? `<button type="button" class="secondary-button compact-button" data-wa-convert ${data.aiAvailable ? '' : 'disabled'}>Convert missing names now</button>${data.aiAvailable ? '' : '<small>AI is not set up here. Type the name instead.</small>'}` : ''}
+        <ul class="wa-names-list">${data.therapies.map((item, index) => `<li><div><strong>${esc(item.name)}</strong><small class="${item.missing ? 'is-missing' : ''}">${item.missing ? 'Shown in English for now' : 'In use'}</small></div>
+          <input type="text" lang="ml" maxlength="80" value="${esc(item.malayalam)}" aria-label="Malayalam name for ${esc(item.name)}" data-wa-name="${index}">
+          <button type="button" class="secondary-button compact-button" data-wa-save-name="${index}">Save</button></li>`).join('')}</ul>`;
+    };
+    const run = async (work, done) => {
+      body.querySelectorAll('button').forEach(button => { button.disabled = true; });
+      try { data = await work(); notice(done(data)); paint(); }
+      catch (error) { notice(error.message, true); body.querySelectorAll('button').forEach(button => { button.disabled = false; }); }
+    };
+    box.addEventListener('toggle', async () => {
+      if (!box.open || data) return;
+      try { data = await options.api('/api/therapy-names'); paint(); }
+      catch (error) { body.textContent = error.message; }
+    });
+    body.addEventListener('click', event => {
+      if (event.target.closest('[data-wa-convert]')) {
+        run(() => post(options.api,'/api/therapy-names/convert',{}), result => result.converted.length ? `${result.converted.length} name(s) converted and in use.` : 'No name could be converted. Type it instead.');
+        return;
+      }
+      const button = event.target.closest('[data-wa-save-name]');
+      if (!button) return;
+      const item = data.therapies[Number(button.dataset.waSaveName)];
+      const malayalam = body.querySelector(`[data-wa-name="${button.dataset.waSaveName}"]`).value;
+      run(() => post(options.api,'/api/therapy-names',{name:item.name,malayalam}), () => `Saved. New messages use this name for ${item.name}.`);
+    });
   }
 
   function mountCalendar(options) {

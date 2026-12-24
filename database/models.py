@@ -36,6 +36,50 @@ class Location(Base):
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+class CentreMeeting(Base):
+    """One weekly meeting in a centre's therapy timetable (Monday = 0)."""
+
+    __tablename__ = "centre_meetings"
+    location_id: Mapped[int] = mapped_column(ForeignKey("locations.id"), primary_key=True)
+    weekday: Mapped[int] = mapped_column(primary_key=True)
+    slot_index: Mapped[int] = mapped_column(primary_key=True)
+
+
+class CentreHoliday(Base):
+    """A day one centre is closed, or every centre when ``location_id`` is empty."""
+
+    __tablename__ = "centre_holidays"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    date: Mapped[date] = mapped_column(Date, index=True)
+    location_id: Mapped[int | None] = mapped_column(ForeignKey("locations.id"))
+    name: Mapped[str] = mapped_column(String(80))
+    created_by: Mapped[str] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class FixedScheduleEntry(Base):
+    """One weekly therapy slot in a centre's fixed timetable (Monday = 0).
+
+    An entry repeats every week from ``start_date`` until ``end_date`` (its last day);
+    no end date means it keeps repeating. Changes end one entry and start another, so
+    a change planned for a later week never alters the weeks before it.
+    """
+
+    __tablename__ = "fixed_schedule_entries"
+    __table_args__ = (Index("ix_fixed_schedule_centre_day", "location_id", "weekday"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    location_id: Mapped[int] = mapped_column(ForeignKey("locations.id"))
+    weekday: Mapped[int] = mapped_column(Integer)
+    slot_index: Mapped[int] = mapped_column(Integer)
+    therapist_id: Mapped[int] = mapped_column(ForeignKey("therapists.id"), index=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"), index=True)
+    department_id: Mapped[int] = mapped_column(ForeignKey("departments.id"))
+    start_date: Mapped[date] = mapped_column(Date)
+    end_date: Mapped[date | None] = mapped_column(Date)
+    created_by: Mapped[str] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class Therapist(Base):
     __tablename__ = "therapists"
     id: Mapped[int] = mapped_column(primary_key=True)

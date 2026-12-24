@@ -7,9 +7,10 @@ application framework. Business rules remain in ``scheduling`` and ``services``.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -51,7 +52,7 @@ from database.repository import (
 from importers.initialize_source import initialize_source_database
 from scheduling.cp_sat_scheduler import generate_weekly_schedule
 from scheduling.slot_config import CONSECUTIVE_TO_NEXT, SLOTS, catalog_slots, known_slot, slot_def, slot_label
-from scheduling.types import ScheduleResult, SolverMode
+from scheduling.types import ScheduleResult, SolverMode, meeting_blocks_slot
 from services.absence_service import mark_patient_absent, mark_therapist_absent
 from services.appointment_service import move_appointment
 from services.admin_reservation_service import (
@@ -60,6 +61,7 @@ from services.admin_reservation_service import (
 )
 from services.cancellation_service import cancel_patient_appointment
 from services.course_progress import CANCELLATION_STREAK_WARNING, cancellation_streaks, course_progress
+from services.meeting_service import change_meeting, load_meeting_slots, meetings_overview
 from services.patient_status_service import change_patient_status, lock_patient
 from services.replacement_service import find_pull_forward_candidates, find_replacement_candidates
 from services.whatsapp_button_service import record_button_clicks
@@ -84,6 +86,9 @@ from services.zoho_creator_service import (
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
+# The workflow already serializes these writes across workers. This also
+# serializes booking and timetable writes in the standalone threaded app.
+MEETING_WRITE_LOCK = Lock()
 ACTIVE_STATUSES = (
     AppointmentStatus.PROPOSED,
     AppointmentStatus.PENDING_CONFIRMATION,
@@ -291,6 +296,7 @@ UNMET_REASON_LABELS = {
     "LOCATION_TRANSITION_IMPOSSIBLE": "Therapies require incompatible locations",
     "CONSECUTIVE_BLOCK_UNAVAILABLE": "No continuous block is long enough",
     "LOCATION_CAPACITY": "Location is full",
+    "CENTRE_MEETING": "The centre has a meeting in this therapy slot",
     "THERAPIST_CAPACITY": "Suitable therapist times are already occupied",
     "PATIENT_DAILY_VISIT_LIMIT": "Child already has another visit that day",
     "PAST_PLANNING_DATE": "No remaining working day is available in this week",
@@ -1195,11 +1201,14 @@ def assistant_attention_payload(
             }
         therapists = matched_therapists
     items = []
+    meetings = load_meeting_slots(session)
     for therapist in therapists:
         if therapist.id in absent_therapists:
             continue
         for slot in range(len(SLOTS)):
             if therapist.id in available_slots and slot not in available_slots[therapist.id]:
+                continue
+            if meeting_blocks_slot(meetings, therapist.location_id, summary_date.weekday(), slot):
                 continue
             if (therapist.id, slot) not in occupied:
                 items.append({"name": therapist.name, "detail": f"{therapist.location.name} · {slot_label(slot)}"})
@@ -1602,6 +1611,11 @@ def schedule_payload(start: date, days: int) -> dict[str, Any]:
         therapist_rows = list(session.scalars(select(Therapist).order_by(Therapist.name)))
         # Sessions of the bookings shown always get a row, even after a shift stops using that time.
         shift_data = calendar_shift_data(session, therapist_rows, {row[0].slot_index for row in rows})
+        meeting_slots = load_meeting_slots(session)
+        from services.holidays import holidays_on
+        holidays = [{"date": day.isoformat(), "locationId": row.location_id, "name": row.name}
+                    for day in (start + timedelta(days=offset) for offset in range(days))
+                    for row in holidays_on(session, day)]
         therapists = [{
             "id": item.id,
             "code": item.therapist_code,
@@ -1656,12 +1670,18 @@ def schedule_payload(start: date, days: int) -> dict[str, Any]:
         "centreSessions": shift_data["centreSessions"],
         "defaultSessions": shift_data["defaultSessions"],
         "shiftOptions": shift_data["shiftOptions"],
+        "holidays": holidays,
+        "meetingSlots": [
+            {"locationId": centre, "weekday": weekday, "start": slot_def(slot).start_time.strftime("%H:%M"),
+             "end": slot_def(slot).end_time.strftime("%H:%M")}
+            for (centre, weekday), slots in meeting_slots.items() for slot in sorted(slots)
+        ],
     }
 
 
 def patients_payload(query: str = "") -> dict[str, Any]:
     """Return patient directory rows with treatment-plan summaries."""
-    query = query.strip().lower()
+    query = " ".join(query.lower().split())  # Any run of spaces counts as one (Zoho names may hold two).
     with SessionLocal() as session:
         requirement_counts = dict(session.execute(
             select(TreatmentRequirement.patient_id, func.count(TreatmentRequirement.id))
@@ -1690,7 +1710,7 @@ def patients_payload(query: str = "") -> dict[str, Any]:
         streaks = cancellation_streaks(session, datetime.now(ZoneInfo("Asia/Kolkata")).date())
     rows = []
     for patient in patients:
-        searchable = f"{patient.patient_code} {patient.name or ''}".lower()
+        searchable = " ".join(f"{patient.patient_code} {patient.name or ''}".lower().split())
         if query and query not in searchable:
             continue
         day_label, time_label = preference_labels(*summarize_preference(patient, preference_rows.get(patient.id, [])))
@@ -1865,6 +1885,164 @@ def operations_payload(today: date | None = None) -> dict[str, Any]:
         "absences": absences[:20],
         "needsRescheduling": [serialize_appointment(row) for row in attention_rows],
     }
+
+
+MOVE_OPTION_TTL = timedelta(minutes=15)
+MOVE_PREVIEW_LOCK = Lock()
+
+
+def _move_context() -> tuple[Any, str]:
+    context = WORKSPACE_CONTEXT.get() or {}
+    return context.get("flow"), context.get("admin_user", "scheduler_manager")
+
+
+def move_options_payload(body: dict[str, Any]) -> dict[str, Any]:
+    """Drag-to-move: the planner's checked options plus (when configured) the AI's ideas and reasons."""
+    from services import move_ai
+    from services.visit_move import DayPlan, move_request
+
+    dragged = datetime.now(timezone.utc)  # Before the AI thinks: the late-child grace is judged at this moment.
+    try:
+        appointment_id, slot = int(body.get("appointmentId")), int(body.get("slot"))
+    except (TypeError, ValueError) as exc:
+        raise ApiError(HTTPStatus.BAD_REQUEST, "Choose a visit and a new start time") from exc
+    with SessionLocal() as session:
+        appointment = session.get(Appointment, appointment_id)
+        if appointment is None:
+            raise ApiError(HTTPStatus.NOT_FOUND, "This visit is no longer on the calendar")
+        plan = DayPlan(session, appointment.date)
+        try:
+            request = move_request(plan, appointment_id, slot)
+        except ValueError as exc:
+            raise ApiError(HTTPStatus.CONFLICT, str(exc)) from exc
+        context = WORKSPACE_CONTEXT.get() or {}
+        # The day is loaded: give the database connection back before the AI thinks (up to a
+        # minute or more), so several drags at once never starve the app's connection pool.
+        session.close()
+        # The AI plans from the whole day; every plan it gives is checked against every rule.
+        # The AI is the only planner (decided 25 Nov 2026); without a valid AI plan nothing is offered.
+        use_ai = body.get("ai", True) is not False and move_ai.enabled()
+        ai = move_ai.suggest(plan, request, sessions=context.get("sessions")) if use_ai else {
+            "status": "off", "note": "AI planning is not set up yet (no API key), so visits cannot be moved by dragging."}
+        result = move_ai.as_result(request, ai) if ai.get("status") == "ok" else {**request, "planner": "ai", "ai": ai}
+    previews = workspace_previews()
+    now = datetime.now(timezone.utc)
+    token = str(uuid4())
+    with MOVE_PREVIEW_LOCK:  # Drags are planned in parallel; never change the dict while another reads it.
+        for key in [k for k, v in list(previews.items()) if isinstance(v, dict) and v.get("kind") == "move"
+                    and now - v["created"] >= MOVE_OPTION_TTL]:
+            previews.pop(key, None)
+        previews[token] = {"kind": "move", "created": now, "dragged": dragged, "result": result}
+    return {**result, "token": token, "autoOffer": staff_addition_auto_offer_for(appointment.date)}
+
+
+def fixed_suggestions_payload(body: dict[str, Any], *, plan: bool) -> dict[str, Any]:
+    """Fixed Schedule: free slots at once, or (``plan``) back to back by moving other children."""
+    from services.fixed_suggestions import back_to_back, suggestions
+
+    with SessionLocal() as session:
+        try:
+            if plan:
+                return back_to_back(session, body, sessions=(WORKSPACE_CONTEXT.get() or {}).get("sessions"))
+            return suggestions(session, body)
+        except ValueError as exc:
+            raise ApiError(HTTPStatus.CONFLICT, str(exc)) from exc
+
+
+def convert_therapy_names() -> dict[str, Any]:
+    """Ask the AI once for the missing Malayalam therapy names; they are used straight away."""
+    from services.therapy_names import convert_missing, overview
+
+    sessions = (WORKSPACE_CONTEXT.get() or {}).get("sessions")
+    if sessions is None:
+        raise ApiError(HTTPStatus.CONFLICT, "Malayalam names are available in daily operations only")
+    result = convert_missing(sessions)
+    with SessionLocal() as session:
+        return {**overview(session), **result}
+
+
+def move_apply_payload(body: dict[str, Any]) -> dict[str, Any]:
+    """Apply the option staff picked (checked again against the current calendar)."""
+    from services.visit_move import apply_option
+
+    stored = workspace_previews().get(str(body.get("token", "")))
+    if (not isinstance(stored, dict) or stored.get("kind") != "move"
+            or datetime.now(timezone.utc) - stored["created"] >= MOVE_OPTION_TTL):
+        raise ApiError(HTTPStatus.CONFLICT, "These options expired. Drag the visit again.")
+    option = next((o for o in stored["result"]["options"] if o["id"] == body.get("optionId")), None)
+    if option is None:
+        raise ApiError(HTTPStatus.BAD_REQUEST, "Choose one of the options")
+    flow, actor = _move_context()
+    option = {**option, "date": stored["result"]["date"], "package": stored["result"]["package"]}
+    with MEETING_WRITE_LOCK, SessionLocal() as session:
+        try:
+            result = apply_option(session, flow, option, actor=actor, messaging=body.get("messaging", "confirm"),
+                                  dragged_at=stored.get("dragged"), shown_at=stored["created"])
+        except ValueError as exc:
+            session.rollback()
+            raise ApiError(HTTPStatus.CONFLICT, str(exc)) from exc
+        session.commit()
+    with MOVE_PREVIEW_LOCK:
+        workspace_previews().pop(str(body.get("token")), None)
+    return result
+
+
+def _history_target(session, day: date, body: dict[str, Any]) -> tuple[int | None, str]:
+    from services.visit_move import plan_target
+
+    action = body.get("action", "restore")
+    try:
+        if action == "undo":  # One exact change: the one given, or the latest not yet undone.
+            return (int(body["versionId"]) if body.get("versionId") else None), "undo"
+        if action == "reset":
+            baseline = plan_target(session, day)
+            if body.get("versionId") is not None and int(body["versionId"]) != baseline:
+                raise ValueError("The initial plan differs from this preview. Review Reset again.")
+            return baseline, "reset"
+        return int(body.get("versionId")), "restore"
+    except (TypeError, ValueError) as exc:
+        raise ApiError(HTTPStatus.CONFLICT, str(exc) if isinstance(exc, ValueError) and str(exc) else
+                       "Choose a version") from exc
+
+
+def history_preview_payload(body: dict[str, Any]) -> dict[str, Any]:
+    """What Undo, Reset or Restore would change, before staff confirm."""
+    from services.visit_move import restore_preview, undo_preview
+
+    day = parse_date(body.get("date"))
+    with SessionLocal() as session:
+        version_id, action = _history_target(session, day, body)
+        try:
+            preview = (undo_preview(session, day, version_id) if action == "undo"
+                       else restore_preview(session, day, version_id))
+            return {**preview, "action": action, "autoOffer": staff_addition_auto_offer_for(day)}
+        except LookupError as exc:
+            raise ApiError(HTTPStatus.NOT_FOUND, str(exc)) from exc
+        except ValueError as exc:
+            raise ApiError(HTTPStatus.CONFLICT, str(exc)) from exc
+
+
+def history_apply_payload(body: dict[str, Any]) -> dict[str, Any]:
+    """Undo one exact change, reset to the scheduler's plan, or restore an earlier version."""
+    from services.visit_move import restore, undo
+
+    day = parse_date(body.get("date"))
+    flow, actor = _move_context()
+    with MEETING_WRITE_LOCK, SessionLocal() as session:
+        version_id, action = _history_target(session, day, body)
+        try:
+            result = (undo(session, flow, day, version_id, actor=actor, messaging=body.get("messaging", "confirm"))
+                      if action == "undo" else
+                      restore(session, flow, day, version_id, kind=action, actor=actor,
+                              messaging=body.get("messaging", "confirm")))
+        except LookupError as exc:
+            session.rollback()
+            raise ApiError(HTTPStatus.NOT_FOUND, str(exc)) from exc
+        except ValueError as exc:
+            session.rollback()
+            raise ApiError(HTTPStatus.CONFLICT, str(exc)) from exc
+        session.commit()
+    return result
 
 
 def staff_addition_auto_offer_for(target: date | None) -> bool:
@@ -2108,6 +2286,13 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
                 days = min(14, max(1, int(params.get("days", ["6"])[0])))
                 self.send_json(schedule_payload(start, days))
                 return
+            if parsed.path == "/api/schedule/history":
+                from services.schedule_history import history_payload
+
+                day = parse_date(parse_qs(parsed.query).get("date", [None])[0])
+                with SessionLocal() as session:
+                    self.send_json(history_payload(session, day))
+                return
             if parsed.path == "/api/patients":
                 params = parse_qs(parsed.query)
                 self.send_json(patients_payload(params.get("q", [""])[0]))
@@ -2127,6 +2312,32 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
                 return
             if parsed.path == "/api/shifts":
                 self.send_json(self.shifts_view(parse_qs(parsed.query)))
+                return
+            if parsed.path == "/api/meetings":
+                raw = parse_qs(parsed.query).get("location", [""])[0]
+                with SessionLocal() as session:
+                    self.send_json(meetings_overview(session, int(raw) if raw else None))
+                return
+            if parsed.path == "/api/therapy-names":
+                from services.therapy_names import overview as therapy_names_overview
+
+                with SessionLocal() as session:
+                    self.send_json(therapy_names_overview(session))
+                return
+            if parsed.path == "/api/holidays":
+                from services.holidays import overview as holidays_overview
+
+                with SessionLocal() as session:
+                    self.send_json(holidays_overview(session))
+                return
+            if parsed.path == "/api/fixed-schedule":
+                from services.fixed_schedule import overview as fixed_schedule_overview
+
+                params = parse_qs(parsed.query)
+                raw = params.get("location", [""])[0]
+                with SessionLocal() as session:
+                    self.send_json(fixed_schedule_overview(
+                        session, int(raw) if raw else None, params.get("start", [None])[0]))
                 return
             if parsed.path == "/api/therapists":
                 params = parse_qs(parsed.query)
@@ -2217,6 +2428,9 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
             if parsed.path == "/api/patients/export":
                 self.export_patients(body)
                 return
+            if parsed.path == "/api/schedule/export":
+                self.export_schedule(body)
+                return
             match = re.fullmatch(r"/api/patients/(\d+)/status", parsed.path)
             if match:
                 self.save_patient_status(int(match.group(1)), body)
@@ -2224,6 +2438,18 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
             match = re.fullmatch(r"/api/patients/(\d+)/schedule", parsed.path)
             if match:
                 self.save_school_child_schedule(int(match.group(1)), body)
+                return
+            if parsed.path == "/api/schedule/move/options":
+                self.send_json(move_options_payload(body))
+                return
+            if parsed.path == "/api/schedule/move/apply":
+                self.send_json(move_apply_payload(body))
+                return
+            if parsed.path == "/api/schedule/history/preview":
+                self.send_json(history_preview_payload(body))
+                return
+            if parsed.path == "/api/schedule/history/apply":
+                self.send_json(history_apply_payload(body))
                 return
             match = re.fullmatch(r"/api/therapists/(\d+)/school-going", parsed.path)
             if match:
@@ -2239,6 +2465,27 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
                 return
             if parsed.path == "/api/shifts":
                 self.save_shift(body)
+                return
+            if parsed.path in ("/api/meetings", "/api/meetings/remove"):
+                self.save_meeting(body, remove=parsed.path.endswith("/remove"))
+                return
+            if parsed.path == "/api/therapy-names":
+                self.save_therapy_name(body)
+                return
+            if parsed.path in ("/api/holidays", "/api/holidays/remove"):
+                self.save_holiday(body, remove=parsed.path.endswith("/remove"))
+                return
+            if parsed.path in ("/api/fixed-schedule/check", "/api/fixed-schedule/change"):
+                self.fixed_schedule_change(body, save=parsed.path.endswith("/change"))
+                return
+            if parsed.path in ("/api/fixed-schedule/suggestions", "/api/fixed-schedule/together"):
+                self.send_json(fixed_suggestions_payload(body, plan=parsed.path.endswith("/together")))
+                return
+            if parsed.path == "/api/fixed-schedule/switch":
+                self.switch_fixed_schedule(body)
+                return
+            if parsed.path == "/api/fixed-schedule/accept":
+                self.accept_fixed_suggestion(body)
                 return
             match = re.fullmatch(r"/api/shifts/(\d+)/archive", parsed.path)
             if match:
@@ -2369,6 +2616,39 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def export_schedule(self, body: dict[str, Any]) -> None:
+        """Send the Schedule tab's day (today or tomorrow) as an Excel download (nothing stored)."""
+        from database.models import AuditLog
+        from services.schedule_export import build_schedule_workbook, schedule_filename
+
+        try:
+            day = date.fromisoformat(str(body.get("date") or ""))
+        except ValueError:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "Choose Today or Tomorrow, then export again.") from None
+        schedule = schedule_payload(day, 1)
+        count = sum(item["date"] == day.isoformat() for item in schedule["appointments"])
+        if not count:
+            raise ApiError(HTTPStatus.NOT_FOUND, "There are no appointments on this day to export.")
+        content = build_schedule_workbook(schedule, day)
+        actor = (WORKSPACE_CONTEXT.get() or {}).get("admin_user", "scheduler_manager")
+        with SessionLocal() as session:
+            # Who exported which day and how many rows; never the names.
+            session.add(AuditLog(action="schedule_export", entity=f"date:{day.isoformat()}", user=actor,
+                                 new_value=json.dumps({"rows": count})))
+            session.commit()
+        identity = getattr(self, "portal_user", None)
+        if identity:
+            from services.portal_access import accounts
+            accounts().audit(identity["email"], "POST /api/schedule/export")
+        filename = schedule_filename(day)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(content)
+
     def save_patient_status(self, patient_id: int, body: dict[str, Any]) -> None:
         """Update internal scheduling eligibility and retain the reason."""
         from zoneinfo import ZoneInfo
@@ -2414,13 +2694,102 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
         with SessionLocal() as session:
             return shifts_overview(session, location_id)
 
+    def save_meeting(self, body: dict[str, Any], *, remove: bool) -> None:
+        location_id = body.get("locationId")
+        actor = (WORKSPACE_CONTEXT.get() or {}).get("admin_user", "scheduler_manager")
+        with MEETING_WRITE_LOCK, SessionLocal() as session:
+            try:
+                change_meeting(session, location_id, body.get("weekday"), body.get("slot"),
+                               remove=remove, actor=actor)
+            except ValueError as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            result = meetings_overview(session, location_id)
+            session.commit()
+        self.send_json(result)
+
+    def save_therapy_name(self, body: dict[str, Any]) -> None:
+        """Staff correct one Malayalam therapy name."""
+        from services.therapy_names import overview, save_name
+
+        actor = (WORKSPACE_CONTEXT.get() or {}).get("admin_user", "scheduler_manager")
+        with SessionLocal() as session:
+            try:
+                save_name(session, body.get("name"), body.get("malayalam"), actor=actor)
+            except ValueError as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            result = overview(session)
+            session.commit()
+        self.send_json(result)
+
+    def save_holiday(self, body: dict[str, Any], *, remove: bool) -> None:
+        """Close a centre (or all) for a day, or open it again; the refreshed list comes back."""
+        from services.holidays import add_holiday, overview, remove_holiday
+
+        actor = (WORKSPACE_CONTEXT.get() or {}).get("admin_user", "scheduler_manager")
+        with MEETING_WRITE_LOCK, SessionLocal() as session:
+            try:
+                if remove:
+                    remove_holiday(session, body.get("id"), actor=actor)
+                else:
+                    preview = add_holiday(session, body, actor=actor,
+                                          flow=(WORKSPACE_CONTEXT.get() or {}).get("flow"))
+                    if preview:
+                        session.rollback()
+                        self.send_json(preview)
+                        return
+            except ValueError as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            result = overview(session)
+            session.commit()
+        self.send_json(result)
+
+    def fixed_schedule_change(self, body: dict[str, Any], *, save: bool) -> None:
+        """Check a weekly timetable change, or save it when nothing blocks it."""
+        from services.fixed_schedule import check_change, save_change
+
+        actor = (WORKSPACE_CONTEXT.get() or {}).get("admin_user", "scheduler_manager")
+        with (MEETING_WRITE_LOCK if save else nullcontext()), SessionLocal() as session:
+            try:
+                result = save_change(session, body, actor=actor) if save else check_change(session, body)
+            except ValueError as exc:
+                raise ApiError(HTTPStatus.CONFLICT if save else HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            if save:
+                session.commit()
+        self.send_json(result)
+
+    def switch_fixed_schedule(self, body: dict[str, Any]) -> None:
+        """Turn one centre's Fixed Schedule on or off for the 2 AM job."""
+        from services.fixed_copy import switch_centre
+
+        actor = (WORKSPACE_CONTEXT.get() or {}).get("admin_user", "scheduler_manager")
+        with MEETING_WRITE_LOCK, SessionLocal() as session:
+            try:
+                switch_centre(session, body.get("locationId"), body.get("on"), actor=actor)
+            except ValueError as exc:
+                raise ApiError(HTTPStatus.CONFLICT, str(exc)) from exc
+            session.commit()
+        self.send_json({"on": body["on"]})
+
+    def accept_fixed_suggestion(self, body: dict[str, Any]) -> None:
+        """Save the suggested slots and the moves that go with them, or nothing."""
+        from services.fixed_suggestions import accept
+
+        actor = (WORKSPACE_CONTEXT.get() or {}).get("admin_user", "scheduler_manager")
+        with MEETING_WRITE_LOCK, SessionLocal() as session:
+            try:
+                result = accept(session, body, actor=actor)
+            except ValueError as exc:
+                raise ApiError(HTTPStatus.CONFLICT, str(exc)) from exc
+            session.commit()
+        self.send_json(result)
+
     def _shift_action(self, action) -> Any:
         """Run one shift change in a transaction; warnings/affected bookings go back to the screen."""
         from services.shift_service import ShiftActionError
 
         context = WORKSPACE_CONTEXT.get() or {}
         actor = context.get("admin_user", "scheduler_manager")
-        with SessionLocal() as session:
+        with MEETING_WRITE_LOCK, SessionLocal() as session:
             try:
                 result = action(session, actor)
             except ShiftActionError as exc:
@@ -2676,7 +3045,7 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
             if name in body and type(body[name]) is not bool:
                 raise ApiError(HTTPStatus.BAD_REQUEST, f"{name} must be true or false")
         try:
-            with SessionLocal() as session:
+            with (MEETING_WRITE_LOCK if save else nullcontext()), SessionLocal() as session:
                 if not save:
                     result = preview_admin_reservation(session, appointment_id, patient_id, body.get("wholeVisit", True))
                     result["autoOffer"] = staff_addition_auto_offer_for(
@@ -2714,7 +3083,7 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
             location_id=body["locationId"],
         )
         try:
-            with SessionLocal() as session:
+            with (MEETING_WRITE_LOCK if save else nullcontext()), SessionLocal() as session:
                 if save:
                     result = reserve_admin_slot(
                         session, source_id=None, opening=opening, whole_visit=False,
@@ -3076,7 +3445,7 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
             raise ApiError(HTTPStatus.BAD_REQUEST, "Choose a valid starting time") from exc
         if not known_slot(new_slot):
             raise ApiError(HTTPStatus.BAD_REQUEST, "Choose a valid starting time")
-        with SessionLocal() as session:
+        with MEETING_WRITE_LOCK, SessionLocal() as session:
             appointment = session.get(Appointment, appointment_id)
             if appointment is None:
                 raise ApiError(HTTPStatus.NOT_FOUND, "Appointment not found")
@@ -3131,7 +3500,7 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
         result = preview["result"]
         if result.status not in ("OPTIMAL", "FEASIBLE") or any(result.validation.values()):
             raise ApiError(HTTPStatus.CONFLICT, "This preview did not pass validation")
-        with SessionLocal() as session:
+        with MEETING_WRITE_LOCK, SessionLocal() as session:
             try:
                 added = save_proposed_schedule(
                     session, result, preview["start"], preview["horizon_days"]

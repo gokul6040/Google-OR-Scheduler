@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from database.models import Appointment, AppointmentStatus, AuditLog
 from scheduling.schedule_validator import validate_schedule
-from scheduling.types import ScheduledAppointment
+from scheduling.types import ScheduledAppointment, meeting_blocks_slot
 from services.patient_status_service import lock_patient
 
 
@@ -64,6 +64,10 @@ def move_appointment(session, problem, existing, appointment: Appointment, new_d
     targets = timetable_for(problem, appointment.location_id).block(new_slot, len(group))
     if targets is None:
         return False, ["This visit's therapies do not fit back-to-back from that starting time."]
+    if any((new_date, slot) != (item.date, item.slot_index) and meeting_blocks_slot(
+        problem.meeting_slots, item.location_id, new_date.weekday(), slot,
+    ) for item, slot in zip(group, targets)):
+        return False, ["This slot is reserved for a centre meeting."]
     replacements = [
         replace(current, date=new_date, slot_index=slot)
         for current, slot in zip(current_items, targets)

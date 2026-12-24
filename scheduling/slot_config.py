@@ -130,6 +130,12 @@ def slot_window(slot_index: object) -> tuple[int, int] | None:
     return _window(slot_index) if type(slot_index) is int else None
 
 
+def slots_overlap(first: int, second: int) -> bool:
+    """Whether two sessions share any clock time."""
+    a, b = slot_window(first), slot_window(second)
+    return a is not None and b is not None and a[0] < b[1] and b[0] < a[1]
+
+
 def _moments(booked: dict, start: int, end: int) -> set[int]:
     """Start moments inside [start, end) where the number of bookings can change."""
     return {start} | {window[0] for window in map(slot_window, booked) if window and start < window[0] < end}

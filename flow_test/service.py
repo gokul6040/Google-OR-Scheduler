@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from config import FLOW_TEST_SOLVER_SETTINGS, SolverSettings
 from database.models import (
-    AdminBookingDecision, Appointment, AppointmentStatus, AuditLog, Department, Location, Patient,
+    AdminBookingDecision, Appointment, AppointmentStatus, AuditLog, CentreMeeting, Department, Location, Patient,
     PatientAvailability, Therapist, TherapistAvailability, TreatmentRequirement,
 )
 from database.repository import (limit_new_bookings_to_day, load_daily_scheduling_problem,
@@ -39,6 +39,7 @@ from scheduling.schedule_validator import validate_schedule
 from scheduling.slot_config import SLOTS, slot_def, slot_label
 from scheduling.types import ScheduledAppointment, ScheduleResult, SchedulingProblem
 from services.admin_reservation_service import reserve_admin_slot
+from services.meeting_service import meeting_table_present
 from services.parent_response_service import (
     process_daily_responses, record_parent_response, weekly_progress,
 )
@@ -47,8 +48,10 @@ from services.whatsapp_service import (
     sender_settings_from_environment, WhatsAppConfigurationError,
 )
 from services.therapy_schedule_template import (
+    BUTTONS as TEMPLATE_BUTTONS, DAILY_PARAMETERS, DAILY_PROFILE, DAILY_TITLES,
     PARAMETERS as THERAPY_TEMPLATE_PARAMETERS, PROFILE as THERAPY_TEMPLATE_PROFILE,
-    prepare_template_job, queue_daily_reminders, schedule_initial_job,
+    PROFILES as THERAPY_TEMPLATE_PROFILES, daily_fields, message_preview,
+    prepare_template_job, queue_daily_reminders, reply_text, schedule_initial_job,
     template_fields, uses_daily_template,
 )
 from services.school_messaging import is_school_name, school_messaging_on, school_summary
@@ -144,6 +147,11 @@ def format_offer_message(fields: dict[str, str]) -> str:
     )
 
 
+# Typed answers to the bilingual message, as its text names them.
+TYPED_REPLIES = {"വരും": "YES", "YES / വരും": "YES", "വരില്ല": "NO", "NO / വരില്ല": "NO",
+                 "സഹായം": "HELP", "HELP / സഹായം": "HELP"}
+
+
 class TestTransport:
     """Explicit live transport; preview mode makes no HTTP requests."""
 
@@ -155,18 +163,20 @@ class TestTransport:
         if self.mode not in {"session", "template"}:
             raise ValueError("FLOW_TEST_MESSAGE_MODE must be session or template")
         self.profile = os.getenv(f"{env_prefix}_TEMPLATE_PROFILE", "legacy").strip()
-        if self.profile not in {"legacy", THERAPY_TEMPLATE_PROFILE}:
+        if self.profile not in {"legacy", *THERAPY_TEMPLATE_PROFILES}:
             raise ValueError("Unknown WhatsApp template profile")
         self.timed_schedule = os.getenv(f"{env_prefix}_TIMED_TEMPLATE_ENABLED", "false").lower() == "true"
-        if self.timed_schedule and (self.mode != "template" or self.profile != THERAPY_TEMPLATE_PROFILE):
-            raise ValueError("Timed offers require template mode and the therapy_schedule_v1 profile")
+        if self.timed_schedule and (self.mode != "template" or self.profile not in THERAPY_TEMPLATE_PROFILES):
+            raise ValueError("Timed offers require template mode and a therapy template profile")
         self.template = os.getenv(f"{env_prefix}_TEMPLATE_NAME", "").strip()
         self.language = os.getenv(f"{env_prefix}_TEMPLATE_LANGUAGE",
-                                 "" if self.profile == THERAPY_TEMPLATE_PROFILE else "en_US").strip()
+                                 "" if self.profile in THERAPY_TEMPLATE_PROFILES else "en_US").strip()
         if self.mode == "session":
             self.parameters = []
         elif self.profile == THERAPY_TEMPLATE_PROFILE:
             self.parameters = list(THERAPY_TEMPLATE_PARAMETERS)
+        elif self.profile == DAILY_PROFILE:
+            self.parameters = list(DAILY_PARAMETERS)
         else:
             self.parameters = json.loads(os.getenv(
                 f"{env_prefix}_TEMPLATE_PARAMETERS", '["{patient}", "{visit_details}"]',
@@ -177,7 +187,8 @@ class TestTransport:
             raise ValueError("Template parameters must be a nonempty JSON string array")
         sample = dict.fromkeys(("patient", "visit_details", "reference", "centre", "date", "time",
                                 "greeting_name", "therapy", "date_display", "schedule",
-                                "session_details", "therapy_count", "message_context"), "TEST")
+                                "session_details", "therapy_count", "message_context", "message_note",
+                                "session_count", "sessions_en", "sessions_ml"), "TEST")
         try:
             for value in self.parameters:
                 value.format_map(sample)
@@ -196,27 +207,28 @@ class TestTransport:
         if not self.live:
             return f"preview-{secrets.token_hex(8)}"
         if kind == "OFFER":
-            marked = payload.get("template_profile") == THERAPY_TEMPLATE_PROFILE
-            configured = self.mode == "template" and self.profile == THERAPY_TEMPLATE_PROFILE
+            marked = payload.get("template_profile")
+            marked = marked if marked in THERAPY_TEMPLATE_PROFILES else None
+            configured = self.profile if self.mode == "template" and self.profile in THERAPY_TEMPLATE_PROFILES else None
             if marked != configured:
                 raise WhatsAppConfigurationError("Offer and configured template profile do not match; review the queue")
             if self.mode == "session" or payload.get("session_override"):
                 if payload.get("session_expires_at", 0) <= time.time():
                     raise ValueError("Coworker must message first to open a 24-hour window")
                 fields = payload["fields"]
+                titles = DAILY_TITLES if marked == DAILY_PROFILE else {"YES": "Yes", "NO": "Cannot attend", "HELP": "Help"}
                 result = send_reply_buttons(
                     self.sender, recipient,
                     format_offer_message(fields),
-                    tuple((f"{payload.get('button_prefix', 'ft')}:{payload['token']}:{action}", title) for action, title in (
-                        ("YES", "Yes"), ("NO", "Cannot attend"), ("HELP", "Help"),
-                    )),
+                    tuple((f"{payload.get('button_prefix', 'ft')}:{payload['token']}:{action}", title)
+                          for action, title in titles.items()),
                 )
             else:
                 values = tuple(value.format_map(payload["fields"]) for value in self.parameters)
                 result = send_template_message(
                     self.sender, recipient, self.template, self.language, values,
                     tuple(f"{payload.get('button_prefix', 'ft')}:{payload['token']}:{action}"
-                          for action in (("YES", "NO") if configured else ("YES", "NO", "HELP"))),
+                          for action in TEMPLATE_BUTTONS.get(configured, ("YES", "NO", "HELP"))),
                 )
         else:
             result = send_text_message(self.sender, recipient, payload["text"])
@@ -496,6 +508,8 @@ class FlowTest(Reliability):
             # Explicit tables and the engine's schema map prevent cross-schema
             # deletion. Ordinary DELETE preserves PostgreSQL ID sequences.
             session.expunge_all()
+            if meeting_table_present(session):
+                session.execute(delete(CentreMeeting))
             for table in reversed(sort_tables(TEST_TABLES)):
                 session.execute(delete(table))
             self._seed(session)
@@ -584,6 +598,14 @@ class FlowTest(Reliability):
             r if r.patient_id in selected_ids else replace(r, sessions_per_week=pinned_counts[r.id])
             for r in problem.requirements
         ]
+        # Centres on the Fixed Schedule, or closed for a holiday, get no new visits from the planner.
+        from services.fixed_copy import not_planned
+        skip = not_planned(session, target)
+        if skip:
+            problem.requirements = [
+                replace(r, sessions_per_week=pinned_counts[r.id]) if r.location_id in skip else r
+                for r in problem.requirements
+            ]
         limit_new_bookings_to_day(problem, target)
         return problem, input_fingerprint
 
@@ -646,6 +668,12 @@ class FlowTest(Reliability):
             # Added only when shifts exist, so fingerprints without shifts are unchanged.
             values["timetables"] = sorted((location, list(table.order), sorted(table.links))
                                           for location, table in problem.timetables.items())
+        from services.fixed_copy import not_planned
+        skip = not_planned(session, problem.planning_start_date) if problem.planning_start_date else ()
+        if skip:
+            values["centres_not_planned"] = sorted(skip)
+        if problem.meeting_slots:
+            values["meeting_slots"] = sorted((key, sorted(slots)) for key, slots in problem.meeting_slots.items())
         return hashlib.sha256(json.dumps(values, default=str, sort_keys=True).encode()).hexdigest()
 
     def preview_daily(
@@ -704,7 +732,7 @@ class FlowTest(Reliability):
         return datetime.now(ZoneInfo("Asia/Kolkata")).date() + timedelta(days=1)
 
     def save_calendar(
-        self, result: ScheduleResult, target: date, *, expected_offer_on_save: bool,
+        self, result: ScheduleResult, target: date, *, expected_offer_on_save: bool, night_plan: bool = False,
     ) -> dict:
         """Save one reviewed day and atomically queue tomorrow's proposed visits."""
         if (
@@ -734,6 +762,12 @@ class FlowTest(Reliability):
                 added = save_proposed_schedule(saving_session, result, target, 1)
             offers = self._publish(session, target) if offer_on_save else 0
             record_daily_planning_start(session, target)
+            # Keep the night plan identifiable even after staff save more plans for the day.
+            from services.schedule_history import record_version
+            kind = "night_plan" if night_plan else "plan"
+            label = "Night plan saved" if night_plan else "Staff plan saved"
+            record_version(session, target, kind, f"{label} ({added} new appointments)",
+                           getattr(self, "admin_id", "scheduler"))
             held = len(list(session.scalars(select(Appointment.id).where(
                 Appointment.date == target, Appointment.status == AppointmentStatus.PROPOSED)))) if offer_on_save else 0
             waiting = sum(json.loads(job.payload).get("fields", {}).get("date") == target.isoformat()
@@ -789,10 +823,13 @@ class FlowTest(Reliability):
             selected = session.get(Appointment, appointment_id)
             if selected is None or selected not in drafts:
                 raise ValueError("Choose a current proposed appointment")
-            drafts = [a for a in drafts if a.patient_id == selected.patient_id and a.bundle_id == selected.bundle_id]
+            drafts = [a for a in drafts if a.patient_id == selected.patient_id and a.location_id == selected.location_id]
+        # One message per child per day (per centre): a child with two visits that day, e.g. a
+        # morning and an afternoon visit split by a gap, gets one offer listing every session.
+        # Visits (bundles) stay separate; only the parent message is combined.
         groups = {}
         for item in drafts:
-            groups.setdefault((item.patient_id, item.bundle_id), []).append(item)
+            groups.setdefault((item.patient_id, item.location_id), []).append(item)
         quarantined_setting = session.get(FlowSetting, "zoho_quarantined_patients")
         quarantined = set(json.loads(quarantined_setting.value)) if quarantined_setting else set()
         school_off = not school_messaging_on(session)
@@ -825,6 +862,8 @@ class FlowTest(Reliability):
                 for key in list(groups):
                     if any(a.location_id in locations for a in groups[key]):
                         del groups[key]
+        from services.therapy_names import names as malayalam_names
+        malayalam = malayalam_names(session)
         for (patient_id, _), items in groups.items():
             items = self._clock_order(items)
             patient = session.get(Patient, patient_id)
@@ -868,11 +907,11 @@ class FlowTest(Reliability):
                 "visit_details": f"{'TEST ONLY | ' if self.is_test else ''}{target.isoformat()} IST | {details} | Ref {token}",
             }
             if uses_daily_template(self):
-                fields.update(template_fields(
-                    (session.get(Department, a.department_id).name,
-                     slot_def(a.slot_index).start_time, slot_def(a.slot_index).end_time)
-                    for a in items
-                ))
+                sessions = [(session.get(Department, a.department_id).name,
+                             slot_def(a.slot_index).start_time, slot_def(a.slot_index).end_time) for a in items]
+                fields.update(template_fields(sessions))
+                if self.transport.profile == DAILY_PROFILE:
+                    fields.update(daily_fields(sessions, malayalam))
             if self.message_mode == "session" and len(format_offer_message(fields)) > 1024:
                 raise ValueError(f"The WhatsApp offer for {patient.patient_code} is too long. Review therapy labels before publishing.")
             outgoing = self._job(session, f"offer:{token}", "OFFER", {
@@ -1125,12 +1164,12 @@ class FlowTest(Reliability):
             command = re.fullmatch(r"(YES|NO|VISIT|DAY|HELP|RESCHEDULE)\s+([a-f0-9]{20})", text, re.I)
             if command:
                 action, token = command.group(1).upper(), command.group(2).lower()
-            elif text.upper() in {"YES", "NO", "VISIT", "DAY", "HELP", "RESCHEDULE"}:
+            elif (typed := TYPED_REPLIES.get(text.upper(), text.upper())) in {"YES", "NO", "VISIT", "DAY", "HELP", "RESCHEDULE"}:
                 context = message.get("context", {}).get("id")
                 original = session.scalar(select(FlowJob).where(FlowJob.message_id == context)) if context else None
                 if original and original.kind == "OFFER":
                     token = json.loads(original.payload)["token"]
-                    action = text.upper()
+                    action = typed
         offer = session.get(FlowOffer, token) if token else None
         if offer is None or offer.recipient != message.get("from"):
             self._inbox(session, job, "Unmatched message — staff review", text or "Unrecognized reply")
@@ -1155,12 +1194,26 @@ class FlowTest(Reliability):
             return
         if action in {"HELP", "RESCHEDULE"}:
             self._audit(session, f"flow_reply_{action.lower()}", f"offer:{token}")
-            self._inbox(session, job, f"Parent requested {action.lower()}", text or action, code)
+            asked = f"Parent requested {action.lower()}"
+            about = text or action
+            if items:  # The connection check's own message covers no visit.
+                visit = ", ".join(f"{session.get(Department, a.department_id).name} {slot_label(a.slot_index)}"
+                                  for a in self._clock_order(items))
+                about = (f"{'Pressed Help' if action == 'HELP' else 'Asked to reschedule'} for {items[0].date:%a} "
+                         f"{items[0].date.day} {items[0].date:%b %Y}: {visit}"
+                         + (f". Message: {text}" if text and text.upper() != action else "."))
+            # A parent tapping the button again does not add a second open request for the same visit.
+            answer = reply_text(session, token, action) if items else None
+            if session.scalar(select(FlowInbox.id).where(FlowInbox.resolved == 0, FlowInbox.patient_code == code,
+                                                         FlowInbox.reason == asked, FlowInbox.text == about).limit(1)) is None:
+                self._inbox(session, job, asked, about, code)
+            elif answer is not None:
+                return  # Already asked and already answered; do not repeat the same message.
             self._job(session, f"help:{job.event_key}", "TEXT", {
                 "recipient": offer.recipient, "token": token, "expected_state": offer.state,
                 "send_before": int(message["timestamp"]) + 86400,
-                "text": self.message_prefix + ("Your request is in the test admin inbox. Your current booking is unchanged."
-                         if self.is_test else "Your request is in the staff inbox. Your current booking is unchanged."),
+                "text": self.message_prefix + (answer or "Your request is in the test admin inbox. Your current booking is unchanged."
+                         if answer or self.is_test else "Your request is in the staff inbox. Your current booking is unchanged."),
             })
         elif action in {"YES", "NO", "VISIT", "DAY"}:
             whole_day = action in {"NO", "DAY"}
@@ -1231,8 +1284,8 @@ class FlowTest(Reliability):
             self._job(session, f"ack:{job.event_key}", "TEXT", {
                 "recipient": offer.recipient, "token": token, "expected_state": offer.state,
                 "send_before": int(message["timestamp"]) + 86400,
-                "text": self.message_prefix + ("Visit confirmed." if action == "YES" else
-                         f"Unavailable for the whole day on {items[0].date.isoformat()}. Your bookings on that date have been released; remaining weekly therapy needs are retained." if whole_day else
+                "text": self.message_prefix + (reply_text(session, token, action) or "Visit confirmed." if action == "YES" else
+                         reply_text(session, token, action) or f"Unavailable for the whole day on {items[0].date.isoformat()}. Your bookings on that date have been released; remaining weekly therapy needs are retained." if whole_day else
                          "Visit decline recorded. Your remaining weekly therapy needs are retained."),
             })
 
@@ -1938,11 +1991,12 @@ class FlowTest(Reliability):
             }
             for job in session.scalars(select(FlowJob).where(FlowJob.event_key.in_(offer_keys))):
                 offer = offer_keys[job.event_key]
-                fields = json.loads(job.payload).get("fields", {})
+                payload = json.loads(job.payload)
+                fields = payload.get("fields", {})
                 offer.update({
                     "send_status": job.status, "delivery": job.delivery,
                     "send_error": job.error,
-                    "message_preview": format_offer_message(fields) if fields else "",
+                    "message_preview": message_preview(payload) or (format_offer_message(fields) if fields else ""),
                 })
             by_entity = {f"offer:{offer['token']}": offer for offer in offers}
             for audit in session.scalars(select(AuditLog).where(

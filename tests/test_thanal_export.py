@@ -216,6 +216,20 @@ def test_a_visit_released_before_any_push_is_never_exported(booked):
     assert [row["fields"]["Status"] for row in preview["changes"]] == ["Scheduled"]
 
 
+@pytest.mark.parametrize("pushed", [False, True])
+def test_holiday_cancels_only_previously_pushed_zoho_rows(booked, pushed):
+    from services.holidays import add_holiday
+    if pushed:
+        _mark_pushed(booked)
+    body = {"date": DAY.isoformat(), "locationId": None, "name": "Closure"}
+    with booked.sessions.begin() as session:
+        opts = dict(actor="staff", today=date(2026, 11, 11), flow=booked)
+        preview = add_holiday(session, body, **opts)
+        add_holiday(session, dict(body, confirmCancellation=preview["key"]), **opts)
+    changes = export_preview(booked, DAY)["changes"]
+    assert [row["fields"]["Status"] for row in changes] == (["Cancelled"] * 2 if pushed else [])
+
+
 def test_staff_cancel_updates_the_same_pushed_zoho_row(booked):
     from services.cancellation_service import cancel_saved_visit
     from flow_test.zoho_export import setting

@@ -74,7 +74,7 @@ class SolverSettings:
     num_search_workers: int = 1  # one worker makes test runs reproducible
     unmet_bundle_penalty: int = 1_000_000
     scheduled_session_reward: int = 10_000
-    preference_reward: int = 100
+    preference_reward: int = 500  # 5x (1 Dec 2026): preferred days/times win more often
     absence_priority_reward: int = 100_000
     cadence_deviation_penalty: int = 5_000
     confirmed_change_penalty: int = 100_000

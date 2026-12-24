@@ -19,7 +19,10 @@
     <symbol id="i-overview" viewBox="0 0 24 24"><path d="M4 13h6V4H4v9Zm0 7h6v-4H4v4Zm10 0h6v-9h-6v9Zm0-13h6V4h-6v3Z"/></symbol>
     <symbol id="i-patients" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
     <symbol id="i-team" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z"/></symbol>
-    <symbol id="i-operations" viewBox="0 0 24 24"><path d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20ZM12 6v6l4 2"/></symbol>
+    <symbol id="i-operations" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+    <symbol id="i-meetings" viewBox="0 0 24 24"><path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v5ZM18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1"/></symbol>
+    <symbol id="i-repeat" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 0 1-3 3H3"/></symbol>
+    <symbol id="i-holidays" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
     <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 5h16M7 12h10M10 19h4"/></symbol>
     <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
@@ -50,10 +53,13 @@
       </div>
       <nav class="primary-nav" aria-label="Primary navigation">
         <button class="nav-item active" data-view="schedule"><svg><use href="#i-calendar"/></svg><span>Schedule</span></button>
+        <button class="nav-item" data-view="fixed"><svg><use href="#i-repeat"/></svg><span>Fixed Schedule</span></button>
         <button class="nav-item" data-view="overview"><svg><use href="#i-overview"/></svg><span>Overview</span></button>
         <button class="nav-item" data-view="patients"><svg><use href="#i-patients"/></svg><span>Patients</span></button>
         <button class="nav-item" data-view="team"><svg><use href="#i-team"/></svg><span>Clinical team</span></button>
         <button class="nav-item" data-view="shifts"><svg><use href="#i-clock"/></svg><span>Shifts</span></button>
+        <button class="nav-item" data-view="meetings"><svg><use href="#i-meetings"/></svg><span>Meetings</span></button>
+        <button class="nav-item" data-view="holidays"><svg><use href="#i-holidays"/></svg><span>Holidays</span></button>
         <button class="nav-item" data-view="operations"><svg><use href="#i-operations"/></svg><span>Operations</span><span class="nav-badge" id="attentionBadge" hidden>0</span></button>
       </nav>
       <div class="sidebar-spacer"></div>
@@ -81,6 +87,7 @@
             </div>
             <div class="heading-actions">
               <button class="secondary-button" id="filterButton"><svg><use href="#i-filter"/></svg>Filters <span class="filter-count" id="filterCount" hidden>0</span></button>
+              <button class="secondary-button" id="scheduleExport" title="Download the day shown (Today or Tomorrow) as an Excel file"><svg><use href="#i-download"/></svg>Export to Excel</button>
             </div>
           </div>
 
@@ -104,10 +111,13 @@
           </div>
         </section>
 
+        <section class="view" id="view-fixed" aria-labelledby="fixedTitle"></section>
         <section class="view" id="view-overview" aria-labelledby="overviewTitle"></section>
         <section class="view" id="view-patients" aria-labelledby="patientsTitle"></section>
         <section class="view" id="view-team" aria-labelledby="teamTitle"></section>
         <section class="view" id="view-shifts" aria-labelledby="shiftsTitle"></section>
+        <section class="view" id="view-meetings" aria-labelledby="meetingsTitle"></section>
+        <section class="view" id="view-holidays" aria-labelledby="holidaysTitle"></section>
         <section class="view" id="view-operations" aria-labelledby="operationsTitle"></section>
         <section class="view" id="view-generator" aria-labelledby="generatorTitle"></section>
       </main>
@@ -136,5 +146,7 @@
   <div class="toast-region" id="toastRegion" aria-live="polite" aria-atomic="true"></div>
   <script src="/whatsapp_controls.js" defer></script>
   <script src="/app.js" defer></script>
+  <script src="/visit_move.js" defer></script>
+  <script src="/fixed_schedule.js" defer></script>
 </body>
 </html>

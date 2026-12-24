@@ -134,6 +134,8 @@ def workspace_html():
     shell = shell.replace('<small>Local workspace</small>', '<small>Fictional test workspace</small>')
     shell = shell.replace('src="/app.js"', 'src="/test/shared.js"')
     shell = shell.replace('src="/whatsapp_controls.js"', 'src="/test/whatsapp_controls.js"')
+    shell = shell.replace('src="/visit_move.js"', 'src="/test/visit_move.js"')
+    shell = shell.replace('src="/fixed_schedule.js"', 'src="/test/fixed_schedule.js"')
     shell = shell.replace('<script src="/test/shared.js"', '<script src="/test/workspace.js" defer></script><script src="/test/shared.js"')
     return shell
 
@@ -149,6 +151,8 @@ def dispatch(request):
             "/test/shared.css": (ROOT.parent / "web" / "styles.css", "text/css"),
             "/test/shared.js": (ROOT.parent / "web" / "app.js", "application/javascript"),
             "/test/whatsapp_controls.js": (ROOT.parent / "web" / "whatsapp_controls.js", "application/javascript"),
+            "/test/visit_move.js": (ROOT.parent / "web" / "visit_move.js", "application/javascript"),
+            "/test/fixed_schedule.js": (ROOT.parent / "web" / "fixed_schedule.js", "application/javascript"),
             "/test/workspace.css": (ROOT / "web" / "workspace.css", "text/css"),
             "/test/workspace.js": (ROOT / "web" / "workspace.js", "application/javascript"),
         }

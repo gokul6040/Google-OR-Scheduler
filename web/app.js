@@ -82,6 +82,11 @@ function parseLocalDate(value) {
   return new Date(year, month - 1, day, 12, 0, 0);
 }
 
+// Search text: lower case with any run of spaces as one, so "AL AMEEN" finds a Zoho name stored as "AL  AMEEN".
+function searchKey(value) {
+  return String(value ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
 function isoDate(value) {
   const year = value.getFullYear();
   const month = String(value.getMonth() + 1).padStart(2, "0");
@@ -204,10 +209,10 @@ function makeSearchableSelect(select, placeholder) {
     picker.append(input, options);
 
     const renderOptions = (query = "") => {
-      const normalized = query.trim().toLowerCase();
+      const normalized = searchKey(query);
       const matching = [...select.options]
         .map((option, index) => ({ option, index, label: option.textContent.trim() }))
-        .filter((item) => !normalized || item.label.toLowerCase().includes(normalized))
+        .filter((item) => !normalized || searchKey(item.label).includes(normalized))
         .slice(0, 60);
       options.innerHTML = matching.length
         ? matching.map((item) => `<button type="button" role="option" aria-selected="${item.option.value === select.value}" data-option-index="${item.index}">${escapeHtml(item.label)}</button>`).join("")
@@ -278,10 +283,13 @@ function setView(view, options = {}) {
   $$(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.view === view));
   $("#sidebar").classList.remove("open");
   $("#mainContent").focus({ preventScroll: true });
+  if (view === "fixed") window.fixedSchedule?.load();  // fixed_schedule.js
   if (view === "overview") loadOverviewView();
   if (view === "patients") loadPatientsView();
   if (view === "team") loadTeamView();
   if (view === "shifts") loadShiftsView();
+  if (view === "meetings") loadMeetingsView();
+  if (view === "holidays") loadHolidaysView();
   if (view === "operations") loadOperationsView();
   if (view === "generator") loadGeneratorView();
 }
@@ -296,7 +304,7 @@ async function initialize() {
     badge.hidden = !state.overview.needsAttention;
     await loadSchedule();
     const requestedView = new URLSearchParams(location.search).get("view");
-    if (["overview", "patients", "team", "operations"].includes(requestedView)) setView(requestedView);
+    if (["fixed", "overview", "patients", "team", "meetings", "holidays", "operations"].includes(requestedView)) setView(requestedView);
   } catch (error) {
     $("#calendarSurface").innerHTML = errorState(error.message);
   }
@@ -309,6 +317,7 @@ function bindShellEvents() {
   }));
   $("#menuButton").addEventListener("click", () => $("#sidebar").classList.toggle("open"));
   $("#filterButton").addEventListener("click", () => openDrawer("filterDrawer"));
+  $("#scheduleExport")?.addEventListener("click", (event) => exportSchedule(event.currentTarget));
   $$('[data-close-drawer]').forEach((button) => button.addEventListener("click", closeDrawers));
   $("#drawerBackdrop").addEventListener("click", closeDrawers);
   document.addEventListener("pointerdown", (event) => {
@@ -451,14 +460,14 @@ function clearFilters() {
 }
 
 function filteredAppointments() {
-  const search = state.filters.search.toLowerCase();
+  const search = searchKey(state.filters.search);
   return state.schedule.appointments.filter((item) => {
     if (state.filters.therapist && String(item.therapistId) !== state.filters.therapist) return false;
     if (state.filters.patient && String(item.patientId) !== state.filters.patient) return false;
     if (state.filters.department && String(item.departmentId) !== state.filters.department) return false;
     if (state.filters.location && String(item.locationId) !== state.filters.location) return false;
     if (state.filters.status && item.status !== state.filters.status) return false;
-    if (search && !`${item.patientCode} ${item.patientName} ${item.therapistCode} ${item.therapistName} ${item.therapy}`.toLowerCase().includes(search)) return false;
+    if (search && !searchKey(`${item.patientCode} ${item.patientName} ${item.therapistCode} ${item.therapistName} ${item.therapy}`).includes(search)) return false;
     return true;
   });
 }
@@ -507,13 +516,26 @@ function updateDateDisplay() {
 }
 
 // A gap between two shown sessions is a break; it is "Lunch" when a shown doctor lunches then.
-function calendarGapRow(session, next, doctors) {
-  if (!next || next.start <= session.end) return "";
+function calendarGap(session, next, doctors) {
+  if (!next || next.start <= session.end) return null;
   const lunch = doctors.some((doctor) => (doctor.breaks || []).some((item) => item.kind === "lunch" && item.start < next.start && item.end > session.end));
-  // Taller for longer breaks: a 15-minute break is about a third of a 40-minute lunch.
-  const clock = (value) => Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5));
-  const breakMinutes = Math.max(5, clock(next.start) - clock(session.end));
-  return `<div class="doctor-grid-row calendar-break-row" style="--break-minutes:${breakMinutes}"><div class="time-label">${escapeHtml(session.end)}</div><div class="calendar-break-label">${lunch ? "Lunch break" : "Break"} · ${escapeHtml(session.end)}–${escapeHtml(next.start)}</div></div>`;
+  return { label: lunch ? "Lunch" : "Break", start: session.end, end: next.start };
+}
+
+// The calendar grid (Schedule and Fixed Schedule): one row per doctor, times across the top.
+// `header(doctor)` gives the doctor's name cell; `cell(doctor, session)` gives one session's cell.
+function doctorGrid(doctors, sessions, header, cell) {
+  const columns = sessions.flatMap((session, index) => {
+    const gap = calendarGap(session, sessions[index + 1], doctors);
+    return gap ? [{ session }, { gap }] : [{ session }];
+  });
+  const widths = columns.map((column) => (column.gap ? "62px" : "160px")).join(" ");
+  const times = columns.map(({ session, gap }) => gap
+    ? `<div class="break-header" title="${gap.label} ${escapeHtml(gap.start)}–${escapeHtml(gap.end)}"><span>${gap.label}</span><small>${escapeHtml(gap.start)}</small></div>`
+    : `<div class="session-header" data-col-slot="${session.id}">${escapeHtml(session.start)}</div>`).join("");
+  const rows = doctors.map((doctor) => `<div class="doctor-grid-row">${header(doctor)}${columns.map(({ session, gap }) =>
+    gap ? '<div class="break-cell" aria-hidden="true"></div>' : cell(doctor, session)).join("")}</div>`).join("");
+  return `<div class="doctor-calendar" style="--session-columns:${widths}"><div class="doctor-grid-header"><div class="time-corner">Doctor</div>${times}</div>${rows}</div>`;
 }
 
 // What a doctor is doing in a session they do not work: their lunch, a break, or off shift.
@@ -546,6 +568,13 @@ function renderDoctorCalendar(appointments) {
     $("#calendarSurface").innerHTML = `<div class="empty-state calendar-day-notice"><span class="empty-state-icon">${icon("calendar")}</span><h3>Closed on Sunday</h3><p>There are no therapy sessions on Sundays.</p></div>`;
     return;
   }
+  const holidays = (state.schedule.holidays || []).filter((item) => item.date === day);
+  const closed = holidays.find((item) => item.locationId === null)
+    || (holidays.length && state.schedule.locations.every((item) => holidays.some((holiday) => holiday.locationId === item.id)) && holidays[0]);
+  if (closed && !saved.length) {
+    $("#calendarSurface").innerHTML = `<div class="empty-state calendar-day-notice"><span class="empty-state-icon">${icon("holidays")}</span><h3>Holiday: ${escapeHtml(closed.name)}</h3><p>Every centre is closed, so no visits are planned for this day.</p></div>`;
+    return;
+  }
   const isTomorrow = sameDate(calendarDay("tomorrow"), state.currentDate);
   if (isTomorrow && !saved.length && !(state.showPreview && state.latestPreview)) {
     $("#calendarSurface").innerHTML = `<div class="empty-state calendar-day-notice not-scheduled"><span class="empty-state-icon">${icon("calendar")}</span><h3>NOT SCHEDULED YET</h3><p>Tomorrow's schedule appears here after automatic planning saves it.</p></div>`;
@@ -556,23 +585,28 @@ function renderDoctorCalendar(appointments) {
     $("#calendarSurface").innerHTML = emptySchedule();
     return;
   }
-  const headers = doctors.map((doctor) => `<div class="doctor-header${doctor.active ? "" : " is-inactive"}" title="${escapeHtml(doctor.zohoDepartment ? `${doctor.name} · ${doctor.zohoDepartment}` : doctor.name)}"><span class="doctor-header-name">${escapeHtml(doctor.name)}</span>${doctor.zohoDepartment ? `<span class="doctor-header-department">${escapeHtml(doctor.zohoDepartment)}</span>` : ""}</div>`).join("");
-  // Rows: the sessions these doctors work (plus any session holding a booking), in clock order.
+  const holidayOf = (doctor) => holidays.find((item) => item.locationId === null || item.locationId === doctor.locationId);
+  const header = (doctor) => `<div class="doctor-header${doctor.active ? "" : " is-inactive"}" title="${escapeHtml(doctor.zohoDepartment ? `${doctor.name} · ${doctor.zohoDepartment}` : doctor.name)}"><span class="doctor-header-name">${escapeHtml(doctor.name)}</span>${doctor.zohoDepartment ? `<span class="doctor-header-department">${escapeHtml(doctor.zohoDepartment)}</span>` : ""}${holidayOf(doctor) ? `<span class="holiday-tag">Holiday: ${escapeHtml(holidayOf(doctor).name)}</span>` : ""}</div>`;
+  // Columns: the sessions these doctors work (plus any session holding a booking), in clock order.
   const shown = new Set(doctors.flatMap((doctor) => doctor.sessions || state.schedule.defaultSessions || []));
   appointments.forEach((item) => { if (doctors.some((doctor) => doctor.id === item.therapistId)) shown.add(item.slot); });
   const sessions = (state.schedule.sessions || []).filter((session) => shown.has(session.id));
-  const rows = sessions.map((session, index) => {
-    const cells = doctors.map((doctor) => {
-      const items = appointments.filter((item) => item.slot === session.id && item.therapistId === doctor.id);
-      const works = (doctor.sessions || state.schedule.defaultSessions || []).includes(session.id);
-      if (!items.length && !works) return `<div class="doctor-cell off-shift">${escapeHtml(offShiftLabel(doctor, session))}</div>`;
-      return `<div class="doctor-cell" ${!items.length ? emptySlotAttributes(day, session.id, doctor.id) : ""}>${items.map(appointmentCard).join("")}</div>`;
-    }).join("");
-    return `<div class="doctor-grid-row"><div class="time-label">${escapeHtml(session.start)}</div>${cells}</div>${calendarGapRow(session, sessions[index + 1], doctors)}`;
-  }).join("");
-  $("#calendarSurface").innerHTML = `<div class="doctor-calendar" style="--doctor-columns:${doctors.length}"><div class="doctor-grid-header"><div class="time-corner">Time</div>${headers}</div>${rows}</div>`;
+  const weekday = (state.currentDate.getDay() + 6) % 7;
+  const meetings = (state.schedule.meetingSlots || []).filter((item) => item.weekday === weekday);
+  const cell = (doctor, session) => {
+    const items = appointments.filter((item) => item.slot === session.id && item.therapistId === doctor.id);
+    const works = (doctor.sessions || state.schedule.defaultSessions || []).includes(session.id);
+    if (!items.length && !works) return `<div class="doctor-cell off-shift" data-col-slot="${session.id}">${escapeHtml(offShiftLabel(doctor, session))}</div>`;
+    if (!items.length && meetings.some((meeting) => meeting.locationId === doctor.locationId
+        && meeting.start < session.end && session.start < meeting.end)) {
+      return `<div class="doctor-cell meeting-slot" data-col-slot="${session.id}">Meeting</div>`;
+    }
+    return `<div class="doctor-cell" data-col-slot="${session.id}" ${!items.length ? emptySlotAttributes(day, session.id, doctor.id) : ""}>${items.map(appointmentCard).join("")}</div>`;
+  };
+  $("#calendarSurface").innerHTML = doctorGrid(doctors, sessions, header, cell);
   bindAppointmentCards();
   bindEmptySlots();
+  window.visitMove?.bind($("#calendarSurface"), day);  // Drag-to-move and History (visit_move.js).
 }
 
 function emptySlotAttributes(date, slot, therapistId = null, patientId = null) {
@@ -861,11 +895,41 @@ function syncPatientCentreFilter(root) {
 
 // The patients the search, Status and Centre filters leave (every page, not just the one shown).
 function filteredPatients() {
-  const query = state.patientQuery.trim().toLowerCase();
+  const query = searchKey(state.patientQuery);
   return state.patients.filter(item =>
-    (!query || `${item.name} ${item.code}`.toLowerCase().includes(query)) &&
+    (!query || searchKey(`${item.name} ${item.code}`).includes(query)) &&
     (state.patientStatusFilter === "all" || item.active === (state.patientStatusFilter === "active")) &&
     (!state.patientCentreFilter || (item.centres || []).includes(state.patientCentreFilter)));
+}
+
+// Schedule tab "Export to Excel": the whole day shown (Today or Tomorrow), as saved; nothing stored.
+async function exportSchedule(button) {
+  const day = isoDate(state.currentDate);
+  const which = sameDate(calendarDay("tomorrow"), state.currentDate) ? "tomorrow" : "today";
+  button.disabled = true;
+  button.innerHTML = `${icon("download")}Exporting…`;
+  try {
+    const response = await apiFetch("/api/schedule/export", { method: "POST", body: JSON.stringify({ date: day }) });
+    if (!response.ok) {
+      let payload = {};
+      try { payload = await response.json(); } catch { /* response guard */ }
+      throw new Error(payload.error || "The export didn’t finish. Please try again.");
+    }
+    const name = (response.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/)?.[1] || `schedule_${day}.xlsx`;
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    toast("Exported", `${which === "tomorrow" ? "Tomorrow" : "Today"}'s schedule saved to ${name}.`);
+  } catch (error) {
+    toast("Couldn’t export", error.message, "error");
+  } finally {
+    button.disabled = false;
+    button.innerHTML = `${icon("download")}Export to Excel`;
+  }
 }
 
 // "Export to Excel": the filtered list, built by the server and downloaded straight away (nothing stored).
@@ -1396,9 +1460,9 @@ function openTherapistStatusDialog(therapist, onSaved) {
 function renderTeamView() {
   const root = $("#view-team");
   if (!teamDirectory || !$("#teamSearch", root)) return;
-  const query = teamFilters.query.trim().toLowerCase();
+  const query = searchKey(teamFilters.query);
   const matches = teamDirectory.therapists.filter((item) =>
-    (!query || `${item.name} ${item.code}`.toLowerCase().includes(query)) &&
+    (!query || searchKey(`${item.name} ${item.code}`).includes(query)) &&
     (teamFilters.status === "all" || item.active === (teamFilters.status === "active")) &&
     (teamFilters.schoolGoing === "all" || Boolean(item.schoolGoing) === (teamFilters.schoolGoing === "yes")) &&
     (teamFilters.workDays === "all" || (therapistWorkDays(item).length < 6) === (teamFilters.workDays === "part")) &&
@@ -1573,7 +1637,7 @@ function confirmAffectedBookings(error) {
     const rows = listed.map((item) => `<li><strong>${escapeHtml(formatDate(parseLocalDate(item.date), { day: "numeric", month: "short" }))} · ${escapeHtml(item.time)}</strong> ${escapeHtml(item.clinician)} · ${escapeHtml(item.patientCode)}${item.clashesWith?.length ? `<span class="shift-clash">Overlaps new ${escapeHtml(item.clashesWith.join(", "))}: not booked then that day</span>` : ""}${item.splitVisit ? `<span class="shift-clash">Back-to-back visit would be split by a lunch break or gap</span>` : ""}</li>`).join("");
     const more = (details.affectedCount || 0) - listed.length;
     const list = rows || more > 0 ? `<ul class="shift-affected-list">${rows}${more > 0 ? `<li>and ${more} more</li>` : ""}</ul>` : "";
-    dialog.innerHTML = `<form method="dialog" class="shift-affected-form"><h3>${escapeHtml(details.title || "Bookings affected by this change")}</h3>${String(error.message).split("\n").map((line) => `<p>${escapeHtml(line)}</p>`).join("")}${list}<div class="dialog-actions"><button class="ghost-button" value="cancel" type="submit">Cancel</button><button class="primary-button" value="ok" type="submit">${escapeHtml(details.confirmLabel || "Save anyway")}</button></div></form>`;
+    dialog.innerHTML = `<form method="dialog" class="shift-affected-form"><h3>${escapeHtml(details.title || "Bookings affected by this change")}</h3>${String(error.message).split("\n").map((line) => `<p>${escapeHtml(line)}</p>`).join("")}${list}<div class="dialog-actions"><button class="ghost-button" value="cancel" type="submit">${escapeHtml(details.cancelLabel || "Cancel")}</button><button class="primary-button" value="ok" type="submit">${escapeHtml(details.confirmLabel || "Save anyway")}</button></div></form>`;
     document.body.append(dialog);
     // Settle from the button itself (the dialog's own close event is not fired reliably everywhere).
     let settled = false;
@@ -1674,6 +1738,312 @@ function renderTeamBulkBar() {
     if (await assignTherapistShift([...teamSelection], $("#teamBulkShift", bar).value)) { teamSelection.clear(); await loadTeamView(); }
     else button.disabled = false;
   });
+}
+
+// ---- Meetings ------------------------------------------------------------------
+
+const meetingWeekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+let meetingsRequest = 0;
+
+function meetingTime(item) {
+  return `${formatClock(item.start)} – ${formatClock(item.end)}`;
+}
+
+async function loadMeetingsView() {
+  const root = $("#view-meetings");
+  const request = ++meetingsRequest;
+  root.innerHTML = '<div class="loading-state"><span class="spinner"></span>Loading meetings…</div>';
+  try {
+    const suffix = state.shiftLocation ? `?location=${encodeURIComponent(state.shiftLocation)}` : "";
+    const data = await api(`/api/meetings${suffix}`);
+    if (request !== meetingsRequest || state.activeView !== "meetings") return;
+    state.shiftLocation = String(data.locationId ?? "");
+    renderMeetingsView(data);
+  } catch (error) {
+    if (request === meetingsRequest) root.innerHTML = errorState(error.message);
+  }
+}
+
+function renderMeetingsView(data) {
+  const root = $("#view-meetings");
+  const centrePicker = data.locations.length ? `<div class="shift-centre-picker meetings-centre"><label for="meetingCentre">Centre</label>
+    <select id="meetingCentre">${data.locations.map((location) => `<option value="${location.id}" ${location.id === data.locationId ? "selected" : ""}>${escapeHtml(location.name)}</option>`).join("")}</select></div>` : "";
+  root.innerHTML = pageHeading("", "Meetings", centrePicker);
+  $("h1", root).id = "meetingsTitle";
+  if (!data.locations.length) {
+    root.insertAdjacentHTML("beforeend", '<p class="panel panel-body">No active centres are available.</p>');
+    return;
+  }
+
+  const rows = data.meetings.map((item, index) => {
+    const day = meetingWeekdays[item.weekday];
+    const time = meetingTime(item);
+    const next = item.firstConflictDate && formatDate(parseLocalDate(item.firstConflictDate), { day: "numeric", month: "short" });
+    const conflict = item.conflictCount ? `<span class="meeting-conflict">${item.conflictCount} already booked · next on ${escapeHtml(next)}</span>` : "";
+    return `<li><div><strong>${escapeHtml(day)}</strong><span>${escapeHtml(time)}</span>
+      ${item.inCurrentShifts ? "" : '<span>Outside current shifts</span>'}${conflict}</div>
+      <button class="secondary-button compact-button" type="button" data-remove-meeting="${index}" aria-label="Remove ${escapeHtml(day)} meeting at ${escapeHtml(time)}">Remove</button></li>`;
+  }).join("");
+  root.insertAdjacentHTML("beforeend", `<p class="meeting-error" id="meetingError" role="alert" hidden></p>
+    <div class="shifts-layout">
+      <section class="panel" aria-labelledby="addMeetingTitle">
+        <div class="panel-header"><h2 id="addMeetingTitle">Add a weekly meeting</h2></div>
+        <form class="panel-body meeting-form" id="meetingForm">
+          <p>The scheduler reserves this time for all clinicians at this centre.</p>
+          <div class="meeting-field"><label for="meetingWeekday">Day</label><select id="meetingWeekday" required><option value="">Choose a day</option>${meetingWeekdays.map((day, index) => `<option value="${index}">${day}</option>`).join("")}</select></div>
+          <div class="meeting-field"><label for="meetingSlot">Therapy slot</label><select id="meetingSlot" required disabled></select></div>
+          <button class="primary-button" type="submit" disabled>${icon("plus")}Save meeting</button>
+        </form>
+      </section>
+      <section class="panel" aria-labelledby="weeklyMeetingsTitle">
+        <div class="panel-header"><div><h2 id="weeklyMeetingsTitle">Weekly meetings</h2><p>Appointments already booked in these slots stay on the schedule for staff to review.</p></div></div>
+        ${rows ? `<ul class="meeting-list">${rows}</ul>` : '<p class="panel-body meeting-empty">No weekly meetings at this centre yet.</p>'}
+      </section>
+    </div>`);
+
+  const centre = $("#meetingCentre", root);
+  const form = $("#meetingForm", root);
+  const weekday = $("#meetingWeekday", form);
+  const slot = $("#meetingSlot", form);
+  const submit = $('button[type="submit"]', form);
+  const removeButtons = $$('[data-remove-meeting]', root);
+  const errorNote = $("#meetingError", root);
+  const updateSlots = () => {
+    const booked = new Set(data.meetings.filter((item) => String(item.weekday) === weekday.value).map((item) => item.slot));
+    const choices = weekday.value === "" ? [] : data.sessions.filter((session) => !booked.has(session.slot));
+    const prompt = !data.sessions.length ? "No active therapy slots" : weekday.value === "" ? "Choose a day first"
+      : choices.length ? "Choose a therapy slot" : "All slots reserved for this day";
+    slot.innerHTML = `<option value="">${prompt}</option>${choices.map((item) => `<option value="${item.slot}">${escapeHtml(meetingTime(item))}</option>`).join("")}`;
+    slot.disabled = !choices.length;
+    submit.disabled = true;
+  };
+  const save = async (remove, day, time) => {
+    const controls = [centre, weekday, slot, submit, ...removeButtons];
+    const disabled = controls.map((item) => item.disabled);
+    controls.forEach((item) => { item.disabled = true; });
+    errorNote.hidden = true;
+    try {
+      const result = await api(remove ? "/api/meetings/remove" : "/api/meetings", {
+        method: "POST", body: JSON.stringify({ locationId: data.locationId, weekday: day, slot: time }),
+      });
+      const label = meetingTime(data.sessions.find((item) => item.slot === time)
+        || data.meetings.find((item) => item.slot === time && item.weekday === day));
+      toast(remove ? "Meeting removed" : "Meeting saved", `${meetingWeekdays[day]} · ${label}`);
+      if (state.activeView === "meetings" && form.isConnected) {
+        renderMeetingsView(result);
+        $("#meetingWeekday", root).focus();
+      }
+      if (state.overview) await loadSchedule();
+    } catch (error) {
+      errorNote.textContent = error.message;
+      errorNote.hidden = false;
+    } finally {
+      controls.forEach((item, index) => { item.disabled = disabled[index]; });
+    }
+  };
+
+  centre.addEventListener("change", () => {
+    state.shiftLocation = centre.value;
+    loadMeetingsView();
+  });
+  weekday.addEventListener("change", updateSlots);
+  slot.addEventListener("change", () => { submit.disabled = !slot.value; });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!submit.disabled) save(false, Number(weekday.value), Number(slot.value));
+  });
+  removeButtons.forEach((button) => button.addEventListener("click", () => {
+    const meeting = data.meetings[Number(button.dataset.removeMeeting)];
+    save(true, meeting.weekday, meeting.slot);
+  }));
+  weekday.disabled = !data.sessions.length;
+  updateSlots();
+}
+
+// ---- Holidays ------------------------------------------------------------------
+
+let holidaysRequest = 0;
+
+async function loadHolidaysView() {
+  const root = $("#view-holidays");
+  const request = ++holidaysRequest;
+  Object.assign(holidayView, { month: "", day: "", tick: null });  // Always open on today's month.
+  root.innerHTML = '<div class="loading-state"><span class="spinner"></span>Loading holidays…</div>';
+  try {
+    const data = await api("/api/holidays");
+    if (request === holidaysRequest && state.activeView === "holidays") renderHolidaysView(data);
+  } catch (error) {
+    if (request === holidaysRequest) root.innerHTML = errorState(error.message);
+  }
+}
+
+// The month on show ("2027-01"), the date picked in the calendar or the form, and the date check.
+const holidayView = { month: "", day: "", tick: null };
+const indiaToday = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+// A page left open overnight moves to the new day (and month) by itself.
+window.setInterval(() => holidayView.tick?.(), 30000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) holidayView.tick?.(); });
+
+function renderHolidaysView(data) {
+  const root = $("#view-holidays");
+  const today = parseLocalDate(data.today);
+  const longDate = (value) => formatDate(parseLocalDate(value), { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+  if (!holidayView.month) holidayView.month = data.today.slice(0, 7);
+  root.innerHTML = `${pageHeading("", "Holidays")}
+    <p class="meeting-error" id="holidayError" role="alert" hidden></p>
+    <div class="shifts-layout">
+      <section class="panel" aria-labelledby="addHolidayTitle">
+        <div class="panel-header"><h2 id="addHolidayTitle">Add a holiday</h2></div>
+        <form class="panel-body meeting-form" id="holidayForm">
+          <p>No new visits are created for the centre on this day. Add it before 2 AM the day before.</p>
+          <div class="meeting-field"><label for="holidayDate">Date</label><input type="date" id="holidayDate" min="${isoDate(addDays(today, 1))}" value="${holidayView.day}" required></div>
+          <div class="meeting-field"><label for="holidayName">Name</label><input type="text" id="holidayName" maxlength="80" placeholder="For example, Republic Day" required></div>
+          <div class="meeting-field"><label for="holidayCentre">Centre</label><select id="holidayCentre"><option value="">All centres</option>${data.locations.map((item) => `<option value="${item.id}">${escapeHtml(item.name)}</option>`).join("")}</select></div>
+          <button class="primary-button" type="submit">${icon("plus")}Save holiday</button>
+        </form>
+      </section>
+      <section class="panel holiday-panel" aria-labelledby="holidayMonthTitle">
+        <div class="panel-header"><h2 id="holidayMonthTitle" aria-live="polite"></h2>
+          <div class="holiday-nav">
+            <button type="button" class="secondary-button compact-button" data-today>Today</button>
+            <button type="button" class="icon-button" data-month="-1" aria-label="Previous month">${icon("chevron-left")}</button>
+            <input type="month" id="holidayMonth" aria-label="Go to month">
+            <button type="button" class="icon-button" data-month="1" aria-label="Next month">${icon("chevron-right")}</button>
+          </div></div>
+        <div id="holidayMonthGrid"></div>
+        <div id="holidayDay" class="holiday-day" aria-live="polite"></div>
+      </section>
+    </div>`;
+  $("h1", root).id = "holidaysTitle";
+  const form = $("#holidayForm", root);
+  const dateInput = $("#holidayDate", form);
+  const errorNote = $("#holidayError", root);
+
+  const save = async (path, body, done) => {
+    const buttons = $$("button", root);
+    const disabled = buttons.map((button) => button.disabled);
+    buttons.forEach((button) => { button.disabled = true; });
+    errorNote.hidden = true;
+    try {
+      let result = await api(path, { method: "POST", body: JSON.stringify(body) });
+      if (result.confirmationRequired) {
+        const count = result.sessions;
+        const proceed = await confirmAffectedBookings({
+          details: { title: `Cancel ${count} scheduled session${count === 1 ? "" : "s"}?`, cancelLabel: "Go back", confirmLabel: "Cancel all and save holiday" },
+          message: `${done[1]} · ${body.name}\nPending offers and reminders will stop. The weekly timetable stays the same. Removing this holiday later will not restore these sessions.\nPlease notify families directly. No holiday message will be sent.`,
+        });
+        if (!proceed || !form.isConnected) return;
+        result = await api(path, { method: "POST", body: JSON.stringify({ ...body, confirmCancellation: result.key }) });
+        done[0] = `Holiday saved · ${count} session${count === 1 ? "" : "s"} cancelled`;
+      }
+      toast(...done);
+      if (state.activeView === "holidays") renderHolidaysView(result);
+      if (state.overview) await loadSchedule();
+    } catch (error) {
+      errorNote.textContent = error.message;
+      errorNote.hidden = false;
+    } finally {
+      buttons.forEach((button, index) => { button.disabled = disabled[index]; });
+    }
+  };
+
+  const drawDay = () => {
+    const day = holidayView.day;
+    const items = data.holidays.filter((item) => item.date === day);
+    $("#holidayDay", root).innerHTML = !day ? "<p>Click a date to add a holiday or see its details.</p>"
+      : `<h3>${escapeHtml(longDate(day))}</h3>${items.length ? `<ul class="meeting-list">${items.map((item) => `<li><div><strong>${escapeHtml(item.name)}</strong><span>${escapeHtml(item.centre)}</span>
+          ${item.visits && !item.past ? `<span class="meeting-conflict">${item.visits} visit${item.visits === 1 ? " is" : "s are"} already on the calendar. Cancel ${item.visits === 1 ? "it" : "them"} if the centre is closed.</span>` : ""}</div>
+          ${item.past ? "" : `<button class="secondary-button compact-button" type="button" data-remove-holiday="${item.id}" aria-label="Remove ${escapeHtml(item.name)}, ${escapeHtml(item.centre)}">Remove</button>`}</li>`).join("")}</ul>`
+        : `<p>${parseLocalDate(day).getDay() === 0 ? "Closed every Sunday." : day > data.today ? "No holiday. Enter a name in the form to add one." : "No holiday."}</p>`}`;
+  };
+
+  const drawMonth = () => {
+    const [year, month] = holidayView.month.split("-").map(Number);
+    const first = new Date(year, month - 1, 1);
+    $("#holidayMonthTitle", root).textContent = formatDate(first, { month: "long", year: "numeric" });
+    $("#holidayMonth", root).value = holidayView.month;
+    const blanks = (first.getDay() + 6) % 7;  // Weeks start on Monday.
+    const total = new Date(year, month, 0).getDate();
+    const cells = Array.from({ length: total }, (_, index) => {
+      const date = new Date(year, month - 1, index + 1);
+      const day = isoDate(date);
+      const items = data.holidays.filter((item) => item.date === day);
+      const everywhere = items.some((item) => item.locationId === null);
+      const sunday = date.getDay() === 0;
+      const reason = items.map((item) => `<span class="holiday-reason">${escapeHtml(item.name)}</span>${item.locationId === null ? "" : `<span class="holiday-where">${escapeHtml(item.centre)}</span>`}`).join("");
+      const spoken = `${longDate(day)}${items.length ? `, holiday: ${items.map((item) => `${item.name}, ${item.centre}`).join("; ")}` : sunday ? ", closed" : ""}`;
+      return `<button type="button" data-holiday-day="${day}" class="${[items.length ? "is-holiday" : "", items.length && !everywhere ? "is-one-centre" : "", sunday ? "is-sunday" : "", day === data.today ? "is-today" : "", day < data.today ? "is-past" : ""].filter(Boolean).join(" ")}" ${day === data.today ? 'aria-current="date"' : ""}
+        aria-pressed="${day === holidayView.day}" aria-label="${escapeHtml(spoken)}" title="${escapeHtml(spoken)}"><strong>${index + 1}</strong>${reason || (sunday ? '<span class="holiday-where">Closed</span>' : "")}</button>`;
+    });
+    $("#holidayMonthGrid", root).innerHTML = `<div class="holiday-grid">${["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((name) => `<div class="holiday-weekday">${name}</div>`).join("")}${'<div class="holiday-blank"></div>'.repeat(blanks)}${cells.join("")}</div>`;
+  };
+
+  $("#holidayMonthGrid", root).addEventListener("click", (event) => {
+    const button = event.target.closest("[data-holiday-day]");
+    if (!button) return;
+    const day = button.dataset.holidayDay;
+    holidayView.day = day;
+    // The form only takes days that can still become a holiday.
+    dateInput.value = day > data.today && parseLocalDate(day).getDay() !== 0 ? day : "";
+    drawMonth();
+    drawDay();
+    $(`[data-holiday-day="${day}"]`, root).focus();
+  });
+  $$("[data-month]", root).forEach((button) => button.addEventListener("click", () => {
+    const [year, month] = holidayView.month.split("-").map(Number);
+    holidayView.month = isoDate(new Date(year, month - 1 + Number(button.dataset.month), 1)).slice(0, 7);
+    drawMonth();
+  }));
+  $("[data-today]", root).addEventListener("click", () => {
+    holidayView.month = data.today.slice(0, 7);
+    drawMonth();
+  });
+  let clock = indiaToday();
+  holidayView.tick = async () => {
+    const now = indiaToday();
+    if (now === clock || state.activeView !== "holidays" || !form.isConnected) return;
+    const before = clock;
+    clock = now;
+    try {
+      const fresh = await api("/api/holidays");
+      if (!form.isConnected) return;
+      // Follow the date only if the current month was on show; staff looking elsewhere stay there.
+      if (holidayView.month === data.today.slice(0, 7)) holidayView.month = fresh.today.slice(0, 7);
+      Object.assign(data, fresh);
+      dateInput.min = isoDate(addDays(parseLocalDate(data.today), 1));
+      drawMonth();
+      drawDay();
+    } catch {
+      clock = before;  // Offline just now: the next check tries again.
+    }
+  };
+  $("#holidayMonth", root).addEventListener("change", (event) => {
+    if (/^\d{4}-\d{2}$/.test(event.target.value)) holidayView.month = event.target.value;
+    drawMonth();
+  });
+  dateInput.addEventListener("change", () => {
+    if (!dateInput.value) return;
+    holidayView.day = dateInput.value;
+    holidayView.month = dateInput.value.slice(0, 7);
+    drawMonth();
+    drawDay();
+  });
+  $("#holidayDay", root).addEventListener("click", (event) => {
+    const button = event.target.closest("[data-remove-holiday]");
+    const item = button && data.holidays.find((holiday) => String(holiday.id) === button.dataset.removeHoliday);
+    if (item) save("/api/holidays/remove", { id: item.id }, ["Holiday removed", `${item.name} · ${longDate(item.date)}`]);
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const centre = $("#holidayCentre", form);
+    const day = dateInput.value;
+    holidayView.day = day;
+    holidayView.month = day.slice(0, 7);
+    save("/api/holidays", { date: day, name: $("#holidayName", form).value, locationId: centre.value ? Number(centre.value) : null },
+      ["Holiday saved", `${longDate(day)} · ${centre.selectedOptions[0].textContent}`]);
+  });
+  drawMonth();
+  drawDay();
 }
 
 // ---- Shifts screen --------------------------------------------------------------
@@ -2397,7 +2767,7 @@ function showReplacementCandidates(groups) {
       const fitText = item => item.joins_existing_visit ? "joins their visit today" : item.visit_sessions > 1 ? (item.sessions_covered === item.visit_sessions ? `can take all ${item.visit_sessions} sessions` : `can take ${item.sessions_covered} of ${item.visit_sessions} sessions`) : "";
       const people = useSuggestions ? suggestion.candidates.map(item => ({id:item.patient_id,name:item.patient_name || item.patient_code,code:item.patient_code,active:true,progress:item.weekly_progress,fit:fitText(item)})) : (await api(`/api/patients?q=${encodeURIComponent(query)}`)).patients;
       if (!current() || latest !== listVersion) return;
-      const filtered = people.filter(item => item.active && (!query || `${item.name} ${item.code}`.toLowerCase().includes(query.toLowerCase())));
+      const filtered = people.filter(item => item.active && (!query || searchKey(`${item.name} ${item.code}`).includes(searchKey(query))));
       const emptyMessage = useSuggestions ? "No matching suggestions. Choose patient searches all active patients." : "No matching active patients. Try searching by name or patient ID.";
       root.innerHTML = filtered.length ? filtered.slice(0,50).map(item => `<button class="replacement-patient" data-replacement-patient="${item.id}"><span class="avatar">${escapeHtml(initials(item.name))}</span><span><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.code)}${item.progress ? ` · ${escapeHtml(item.progress)} weekly sessions` : ""}${item.fit ? ` · ${escapeHtml(item.fit)}` : ""}</small></span>${icon("chevron-right")}</button>`).join("") + (filtered.length>50 ? '<p class="candidate-intro">Showing 50 matches. Refine your search to find another patient.</p>' : "") : `<p class="candidate-intro">${emptyMessage}</p>`;
       $$('[data-replacement-patient]',root).forEach(button => {

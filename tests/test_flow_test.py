@@ -94,6 +94,28 @@ def test_publish_once_per_visit_without_network(flow):
     assert all(a["status"] == "PENDING_CONFIRMATION" for a in state["appointments"])
 
 
+def test_child_with_two_visits_in_a_day_gets_one_offer(flow):
+    flow.generate(MONDAY)
+    with flow.sessions.begin() as session:
+        child = list(session.scalars(select(Appointment).join(Patient).where(
+            Patient.patient_code == "TEST-A", Appointment.date == MONDAY).order_by(Appointment.slot_index)))
+        assert len(child) == 2
+        for index, item in enumerate(child):
+            item.bundle_id = f"split-visit-{index}"  # e.g. a staff list with a gap between sessions
+        ids = sorted(a.id for a in child)
+    assert flow.publish(MONDAY) == 3
+    flow.drain()
+    offers = [o for o in flow.state(MONDAY)["offers"] if o["patient"] == "TEST-A"]
+    assert len(offers) == 1
+    with flow.sessions() as session:
+        offer = session.scalar(select(FlowOffer).where(FlowOffer.token == offers[0]["token"]))
+        assert sorted(json.loads(offer.appointment_ids)) == ids
+        # The visits themselves stay separate.
+        assert {session.get(Appointment, i).bundle_id for i in ids} == {"split-visit-0", "split-visit-1"}
+    reply(flow, offers[0]["token"], "YES")
+    assert all(a["status"] == "CONFIRMED" for a in flow.state(MONDAY)["appointments"] if a["patient"] == "TEST-A")
+
+
 def test_yes_confirms_whole_visit_without_moving_others(flow):
     tokens = publish(flow)
     before = flow.state(MONDAY)["appointments"]
@@ -669,6 +691,12 @@ def test_whole_day_no_closes_other_open_offers_for_same_child_only(flow):
     with flow.sessions.begin() as session:
         a_rows = list(session.scalars(select(Appointment).where(Appointment.patient_id == 1)))
         a_rows[1].bundle_id = "A-separate-offer"
+        # Held back so it gets its own, later offer (one offer covers a child's whole day otherwise).
+        a_rows[1].status = AppointmentStatus.NEEDS_RESCHEDULING
+        held_id = a_rows[1].id
+    flow.publish(MONDAY)
+    with flow.sessions.begin() as session:
+        session.get(Appointment, held_id).status = AppointmentStatus.PROPOSED
     flow.publish(MONDAY)
     flow.drain()
     offers = flow.state(MONDAY)["offers"]

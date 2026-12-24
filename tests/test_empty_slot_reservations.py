@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 import web_app
 from database.models import (
     AdminSlotReservation, Appointment, AppointmentStatus, Department, Location,
-    Patient, TreatmentRequirement,
+    Patient, Therapist, TreatmentRequirement,
 )
 from importers.parent_response_demo_importer import load_parent_response_demo
 from services.admin_reservation_service import (
@@ -55,6 +55,40 @@ def test_empty_preview_writes_nothing_and_confirm_saves_exact_cell(db_session, e
     for identifier, snapshot in before.items():
         row = db_session.get(Appointment, identifier)
         assert (row.patient_id, row.status, row.slot_index) == snapshot
+
+
+def test_empty_slot_books_the_childs_planned_therapy_not_the_doctors_zoho_label(db_session, empty_booking):
+    """16 Dec 2026: a doctor whose Zoho department is "... Assessment" gives the child's planned
+    "... Session"; adding the child to that doctor's slot books the planned therapy, no warning."""
+    patient, opening = empty_booking
+    plan = db_session.scalar(select(TreatmentRequirement).where(TreatmentRequirement.patient_id == patient.id))
+    assessment = Department(name="Occupational Therapy Assessment", active=True)
+    db_session.add(assessment)
+    db_session.flush()
+    db_session.get(Therapist, opening.therapist_id).department_id = assessment.id  # the doctor's Zoho label
+    db_session.commit()
+    labelled = replace(opening, department_id=assessment.id)  # what the calendar sends for this doctor
+    preview = preview_empty_slot(db_session, labelled, patient.id)
+    assert "THERAPY_NOT_IN_PLAN" not in {row["code"] for row in preview["warnings"]}
+    assert preview["slots"][0]["department_id"] == plan.department_id
+    assert preview["slots"][0]["counts_toward_requirement"]
+    booking = db_session.get(Appointment, book(db_session, patient, labelled, preview)["appointment_ids"][0])
+    assert booking.department_id == plan.department_id and booking.treatment_requirement_id == plan.id
+
+
+def test_empty_slot_keeps_the_warning_when_nothing_in_the_plan_fits(db_session, empty_booking):
+    patient, opening = empty_booking
+    other = Patient(patient_code="EMPTY-OTHER-PLAN", name="Other plan", active=True)
+    unrelated = Department(name="Hydro Therapy", active=True)
+    db_session.add_all([other, unrelated])
+    db_session.flush()
+    db_session.add(TreatmentRequirement(patient_id=other.id, department_id=unrelated.id,
+                                        assigned_therapist_id=opening.therapist_id + 1000, location_id=opening.location_id,
+                                        sessions_per_week=1, sequence_order=1, active=True))
+    db_session.commit()
+    preview = preview_empty_slot(db_session, opening, other.id)
+    assert "THERAPY_NOT_IN_PLAN" in {row["code"] for row in preview["warnings"]}
+    assert preview["slots"][0]["department_id"] == opening.department_id
 
 
 def test_empty_booking_requires_explicit_override_for_plan_mismatch(db_session, empty_booking):

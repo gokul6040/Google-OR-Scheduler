@@ -23,7 +23,8 @@ from database.repository import load_scheduling_problem
 from scheduling.rules import placement_rejection_reason
 from scheduling.slot_config import peak_booked, timetable_for
 from services.shift_service import centre_timetable, clock_key, load_shift_context
-from scheduling.types import BundleItem, TherapyBundle
+from scheduling.types import BundleItem, TherapyBundle, meeting_blocks_slot
+from services.meeting_service import load_meeting_slots
 from services.admin_reservation_service import (
     RELEASED_STATUSES, is_reserved_source, reserved_source_ids,
 )
@@ -197,6 +198,9 @@ def find_replacement_candidates(session, vacant: Appointment, week_start, *, who
 
 def find_pull_forward_candidates(session, vacant: Appointment, horizon_end):
     """Find later continuous visits that could start in a cancelled opening."""
+    meetings = load_meeting_slots(session, vacant.location_id)
+    if meeting_blocks_slot(meetings, vacant.location_id, vacant.date.weekday(), vacant.slot_index):
+        return []
     future = list(session.scalars(select(Appointment).where(
         Appointment.date > vacant.date,
         Appointment.date <= horizon_end,
@@ -273,6 +277,7 @@ def find_pull_forward_candidates(session, vacant: Appointment, horizon_end):
                 TherapistAbsence.date == vacant.date,
             ))
             if (not patient_available or not therapist_available or therapist_absent
+                    or meeting_blocks_slot(meetings, item.location_id, target_weekday, target_slot)
                     or not on_shift(item.therapist_id, target_slot)):
                 viable = False
                 break

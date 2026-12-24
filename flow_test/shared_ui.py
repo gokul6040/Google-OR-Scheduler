@@ -13,7 +13,8 @@ from config import SolverSettings
 
 GET_ROUTES = (
     r"/api/schedules/jobs/\d+",
-    r"/api/(overview|schedule|patients|therapists|operations|health|shifts)",
+    r"/api/(overview|schedule|patients|therapists|operations|health|shifts|meetings|holidays|fixed-schedule|therapy-names)",
+    r"/api/schedule/history",
     r"/api/zoho/(status|draft)",
     r"/api/patients/\d+/preferences",
     r"/api/patients/\d+/activation",
@@ -25,6 +26,7 @@ POST_ROUTES = (
     r"/api/zoho/export/(preview|prepare|ack|failures|finish|push)",
     r"/api/absences",
     r"/api/patients/export",
+    r"/api/schedule/export",
     r"/api/patients/\d+/preferences",
     r"/api/patients/\d+/status",
     r"/api/patients/\d+/schedule",
@@ -36,10 +38,15 @@ POST_ROUTES = (
     r"/api/shifts/\d+/archive",
     r"/api/shifts/default/archive",
     r"/api/shifts/\d+/reactivate",
+    r"/api/meetings(?:/remove)?",
+    r"/api/holidays(?:/remove)?",
+    r"/api/therapy-names(?:/convert)?",
+    r"/api/fixed-schedule/(check|change|suggestions|together|accept|switch)",
     r"/api/appointments/\d+/(cancel|staff-cancel|move|reservation-preview|reserve)",
     r"/api/calendar/(reservation-preview|reserve)",
     r"/api/schedules/generate",
     r"/api/schedules/[0-9a-f-]+/save",
+    r"/api/schedule/(move/options|move/apply|history/preview|history/apply)",
 )
 
 
@@ -287,9 +294,40 @@ def dispatch_shared_api(request, instance, *, prefix: str = "/test") -> bool:
         getattr(instance, "calendar_push", dispatch_calendar_push)(request, instance)
         return True
 
+    if request.command == "POST" and path in (
+            "/api/schedule/move/options", "/api/schedule/history/preview",
+            "/api/fixed-schedule/suggestions", "/api/fixed-schedule/together", "/api/therapy-names/convert"):
+        # Read-only planning (and the AI's thinking time) must never hold the workflow lock.
+        if not hasattr(instance, "previews"):
+            instance.previews = {}
+        context = web_app.WORKSPACE_CONTEXT.set({
+            "sessions": instance.flow.sessions, "previews": instance.previews,
+            "admin_user": (getattr(request, "portal_user", None) or {}).get("email", getattr(instance.flow, "admin_id", "scheduler_manager")),
+            "flow": instance.flow,
+        })
+        adapter = web_app.TherapySchedulerHandler.__new__(web_app.TherapySchedulerHandler)
+        adapter.__dict__.update(request.__dict__)
+        adapter.path = request.path.removeprefix(prefix)
+        adapter._headers_buffer = []
+        try:
+            body = adapter.read_json()
+            if path == "/api/therapy-names/convert":
+                adapter.send_json(web_app.convert_therapy_names())
+            elif path.startswith("/api/fixed-schedule/"):
+                adapter.send_json(web_app.fixed_suggestions_payload(body, plan=path.endswith("together")))
+            else:
+                adapter.send_json(web_app.move_options_payload(body) if path.endswith("options")
+                                  else web_app.history_preview_payload(body))
+        except web_app.ApiError as exc:
+            adapter.send_json({"error": exc.message}, exc.status)
+        finally:
+            web_app.WORKSPACE_CONTEXT.reset(context)
+        return True
+
     status_change = request.command == "POST" and (
         re.fullmatch(r"/api/(patients|therapists)/\d+/status", path)
-        or re.fullmatch(r"/api/appointments/\d+/staff-cancel", path))
+        or re.fullmatch(r"/api/appointments/\d+/staff-cancel", path)
+        or path in ("/api/holidays", "/api/schedule/move/apply", "/api/schedule/history/apply"))
     # Match the worker's lock order so a send is settled before deciding how to handle its offer.
     with (instance.flow.sender_lock if status_change else nullcontext()), instance.flow.lock:
         if not hasattr(instance, "previews"):

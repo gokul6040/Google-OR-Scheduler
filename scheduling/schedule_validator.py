@@ -1,7 +1,7 @@
 from collections import Counter, defaultdict
 
 from scheduling.slot_config import known_slot, overbooked_moments, timetable_for
-from scheduling.types import ScheduledAppointment, SchedulingProblem, ValidationIssue
+from scheduling.types import ScheduledAppointment, SchedulingProblem, ValidationIssue, meeting_blocks_slot
 
 
 REPORT_KEYS = (
@@ -53,7 +53,11 @@ def validate_schedule(problem: SchedulingProblem, appointments: list[ScheduledAp
         if "PATIENT_ABSENCE" not in accepted and (appointment.patient_id, appointment.date, appointment.slot_index) in problem.patient_absences:
             issues.append(ValidationIssue("patient_absence_conflicts", "Patient is absent."))
         weekday = appointment.date.weekday()
-        if "THERAPIST_UNAVAILABLE" not in accepted and (appointment.therapist_id, weekday, appointment.slot_index) not in problem.therapist_availability:
+        if appointment not in pinned and meeting_blocks_slot(
+            problem.meeting_slots, appointment.location_id, weekday, appointment.slot_index,
+        ):
+            issues.append(ValidationIssue("therapist_availability_conflicts", "This slot is reserved for a centre meeting."))
+        elif "THERAPIST_UNAVAILABLE" not in accepted and (appointment.therapist_id, weekday, appointment.slot_index) not in problem.therapist_availability:
             issues.append(ValidationIssue(
                 "therapist_availability_conflicts", "Therapist is unavailable in the requested slot."
             ))

@@ -398,6 +398,37 @@ def test_push_switch_confirms_unsent_visits_only_when_enabled(main_operations, m
     assert calls == []
 
 
+def test_push_switch_confirms_a_day_that_has_no_offers_at_all(main_operations, monkeypatch):
+    """A staff timetable saved by hand has pending visits but no WhatsApp offers."""
+    from database.models import Appointment
+    from flow_test.models import FlowJob, FlowOffer, FlowOfferAppointment
+    from flow_test.zoho_export import finalise_unanswered
+
+    instance, reports, calls = main_operations
+    assert import_source(instance, reports)[0] == 200
+    code, raw = request("/workflow/api/schedules/generate", {"start": DAY.isoformat(), "patients": ["TEST-H"]}, token=KEY)
+    preview = generated_preview(instance, code, raw)
+    assert request(f"/workflow/api/schedules/{preview['previewId']}/save", {}, token=KEY)[0] == 200
+    with instance.flow.sessions.begin() as session:
+        session.query(FlowOfferAppointment).delete()
+        session.query(FlowJob).filter(FlowJob.kind != "PLANNING").delete()
+        session.query(FlowOffer).delete()
+        pending = [a.id for a in session.query(Appointment).filter(Appointment.date == DAY)]
+    assert pending
+    monkeypatch.delenv("MAIN_WORKFLOW_PUSH_UNSENT_AS_SCHEDULED", raising=False)
+    with instance.flow.sessions.begin() as session:
+        assert finalise_unanswered(instance.flow, session, DAY) == 0
+    monkeypatch.setenv("MAIN_WORKFLOW_PUSH_UNSENT_AS_SCHEDULED", "true")
+    with monkeypatch.context() as live:
+        live.setattr(instance.flow, "live", True)
+        with instance.flow.sessions.begin() as session:
+            assert finalise_unanswered(instance.flow, session, DAY, dry_run=True) == 0
+    with instance.flow.sessions.begin() as session:
+        assert finalise_unanswered(instance.flow, session, DAY) == len(pending)
+    assert {a["status"] for a in instance.flow.state(DAY)["appointments"]} == {"CONFIRMED"}
+    assert calls == []
+
+
 def test_push_switch_waits_for_parents_who_were_actually_messaged(main_operations, monkeypatch):
     from flow_test.zoho_export import finalise_unanswered
 

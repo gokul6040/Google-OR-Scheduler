@@ -1,7 +1,7 @@
 from datetime import timedelta
 
 from scheduling.slot_config import WORKING_DAYS, timetable_for
-from scheduling.types import SchedulingProblem, TherapyBundle
+from scheduling.types import SchedulingProblem, TherapyBundle, meeting_blocks_slot
 
 
 def bundle_sessions(problem: SchedulingProblem, bundle: TherapyBundle, start_slot: int) -> tuple[int, ...] | None:
@@ -33,6 +33,8 @@ def placement_rejection_reason(
         therapist_ids = tuple(item.therapist_id for item in bundle.items)
     for offset, item in enumerate(bundle.items):
         slot = sessions[offset]
+        if meeting_blocks_slot(problem.meeting_slots, item.location_id, weekday, slot):
+            return "CENTRE_MEETING"
         if item.plan_start_date and target_date < item.plan_start_date:
             return "PLAN_NOT_STARTED"
         if item.plan_end_date and target_date > item.plan_end_date:

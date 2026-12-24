@@ -4,6 +4,16 @@ from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum
 
+from scheduling.slot_config import slots_overlap
+
+
+MeetingSlots = dict[tuple[int, int], frozenset[int]]  # (centre, weekday) -> reserved sessions
+
+
+def meeting_blocks_slot(meetings: MeetingSlots, location_id: int, weekday: int, slot: int) -> bool:
+    reserved = meetings.get((location_id, weekday), ())
+    return slot in reserved or any(slots_overlap(slot, meeting) for meeting in reserved)
+
 
 class SolverMode(str, Enum):
     STRICT = "STRICT"
@@ -67,6 +77,7 @@ class SchedulingProblem:
     # Centre id -> Timetable (scheduling.slot_config). Centres without configured
     # shifts use the original 10-session timetable.
     timetables: dict = field(default_factory=dict)
+    meeting_slots: MeetingSlots = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,250 @@
 # Therapy Scheduler Rules
 
+## Bilingual WhatsApp message with Help — 24 December 2026
+
+User decisions (24 Dec 2026): the daily message uses the approved template `eic_daily_therapy`
+(English and Malayalam) with three buttons: Yes / വരും, No / വരില്ല, Help / സഹായം.
+
+- **Implemented, not switched on.** The profile `daily_therapy_v2` fills the template's five fields:
+  1 = "." in the first message, or "⚠️ You haven't replied yet. Kindly reply Yes or No to confirm your
+  availability for tomorrow." in the reminder; 2 and 4 = the number of sessions; 3 = each session with
+  its time in English, marked 🟪; 5 = the same in Malayalam. The child's name and centre are not in the
+  message, and the reminder line stays in English (both confirmed by the user).
+- All sessions stay on one line, as WhatsApp requires. On a long day the word "Session" is left out so
+  the message stays within 1,024 characters.
+- **Help** leaves the visit unanswered. It is never assumed accepted at the 23:00 push, and no "You
+  haven't replied yet" reminder follows. The parent can still press Yes or No. Pressing Help again adds no
+  second open request and no second answer.
+- **Answers after a button** use the user's own English and Malayalam wording (24 Dec 2026): Yes asks
+  the parent to arrive 15 minutes early; No says the day's sessions are cancelled and later sessions
+  will be communicated; Help says a team member will be in contact. Only parents who got the bilingual
+  message receive them. The wording
+  always says "tomorrow", because the message goes out the day before (confirmed by the user).
+- The WhatsApp tab filters **Parent replies** by Help, Yes, No, Awaiting reply and Other, and **Needs
+  attention** by Help requests. "View offered message" shows the bilingual text.
+- The words വരും, വരില്ല and സഹായം typed as a reply to the message work like the buttons.
+- **Malayalam therapy names are converted once and saved.** The 2 AM job asks the AI for each therapy
+  without a name and uses the answer straight away, with no staff approval and no alert (user's
+  decision). Only the therapy name is sent. If the AI is unavailable, the Malayalam half shows the
+  name in English and the next run tries again. Staff can correct a name in the WhatsApp tab.
+- An offer queued for one template is never sent with the other. Clear the old queue before changing
+  `MAIN_WORKFLOW_TEMPLATE_PROFILE` and `MAIN_WORKFLOW_TEMPLATE_NAME`, on the app, jobs and sender together.
+- Tests: `tests/test_daily_template.py`.
+
+## Fixed Schedule: one weekly timetable per centre — 23 December 2026
+
+User decisions (21–23 Dec 2026): the daily plan will come from a Monday–Saturday timetable that
+repeats every week. Each centre fills its own. Staff change it in a **Fixed Schedule** tab.
+
+- **Implemented — weekly timetable.** Fixed Schedule shows Monday to Saturday for one centre, with
+  clinicians down the side and session times across the top. The Schedule calendar uses the same
+  layout (decided 23 Dec 2026). Staff add, move (drag, or choose another day), replace
+  or remove a child. A saved slot repeats every week until it is changed.
+- **Implemented — start date.** The date at the top (default next Monday) sets both the timetable
+  shown and the first week of a change. It must be after today. Earlier weeks stay as they were.
+- **Implemented — blocked straight away and again at save.** A clinician or child already booked at
+  that time (at any centre, including changes that start later); an inactive child or clinician; a
+  child or clinician not in the app; a clinician from another centre; a centre meeting; a time that
+  is not a session.
+- **Implemented — warned, still allowed.** No active plan; therapy, clinician or centre different
+  from the plan; outside the clinician's shift or working days;
+  a school-going clinician; two centres on one day. A clinician's day off is said while staff make
+  the change but is not marked or listed afterwards. A school child in the timetable is not a warning,
+  even with "Add in schedule" unticked: that tick only guides the nightly planner (decided 23 Dec 2026).
+- **Implemented — Issues list.** Lists the slots above for all six days, including problems that
+  appear after saving (such as a child becoming inactive). The number of weekly sessions is not an
+  issue, whether more or fewer than the plan (decided 23 Dec 2026). Staff filter the list by issue
+  type, therapist, day, and child name or ID, together if needed; only types with issues appear. Children not yet in the
+  timetable are not listed.
+- **Implemented — the timetable alone changes nothing else.** Until a centre is switched on, its
+  timetable creates no visits, WhatsApp messages or Zoho rows, and the nightly planner ignores it.
+- **Implemented — the 2 AM copy.** For a switched-on centre, the 02:00 job copies tomorrow's slots
+  into the calendar and the solver does not plan that centre. The other centres are planned as before.
+  - Left out and listed for staff in one alert per centre: an inactive child or clinician, an absent
+    child or clinician, a centre meeting, and a time staff already used for another visit that day.
+  - Back-to-back slots become one visit. A different clinician, a therapy outside the plan, a day
+    off or a school child left out of daily planning is copied as staff decided it.
+  - Offers are queued as for any saved plan, one per child and day. The job never sends.
+  - A centre's day is copied once. A rerun never adds visits again or undoes staff changes. If the
+    copy fails, nothing is saved and staff are alerted; if only the solver fails for the other
+    centres, the copy stays and the alert says so. The copy is the day's "initial plan" in History.
+  - A switched-on centre whose timetable is empty that day gets no visits, and staff are alerted.
+  - **On/Off per centre (24 Dec 2026).** The Fixed Schedule page shows whether the centre's timetable is
+    in daily use and turns it on or off, from the next 2 AM run. Visits already on the calendar do not
+    change. Turning on shows the slots for the next six working days, warns about empty ones, and is
+    refused when all are empty. Off hands the centre back to the planner. Every centre starts Off.
+- **Implemented — suggestions after adding a child (decided 23 Dec 2026: free slots and back to back
+  "should be together").** Once a child is added or replaces another, one window shows places for the
+  therapies in their plan that still need weekly sessions. It also opens from any child's slot.
+  - *Free slots:* every session where the plan's own clinician and the child are both free, within
+    shift and working days and outside meetings. Nobody else moves. Staff may pick several, but a
+    therapy is never suggested twice on one day.
+  - *Back to back:* one session of each other therapy directly beside this slot on the same day. If
+    nobody has to move it shows at once. Otherwise the AI planner looks for the smallest change, and
+    the solver steps in when the AI is off, busy, over its limit, slow or finds nothing valid. At
+    most four other children move, only within that day, with the same clinicians, and their visit is
+    never broken up. A child with two separate visits that day never gets a longer day. If not every therapy can fit that day, the window says which are left out.
+  - The AI sees children only as C1, C2 and never changes anything. It uses the `MOVE_AI_*` settings
+    and the same daily limit as calendar moves.
+  - Every idea is checked again when staff accept it, then saved completely or not at all. Moves
+    repeat every week, so the window names the families to tell.
+- **Agreed, not implemented yet:** loading Calicut's timetable.
+- Storage: new table `fixed_schedule_entries`, created on the first save in an existing database.
+- Tests: `tests/test_fixed_schedule.py`, `tests/test_fixed_suggestions.py`, `tests/test_fixed_copy.py`
+  and `tests/test_main_root_workflow.py`.
+
+## Holidays — 23 December 2026
+
+- **Implemented.** On the **Holidays** page staff close one centre or all centres for a date after
+  today, with a name. Sundays are already closed. A month calendar shows holidays in red with their
+  name (and the centre, when only one is closed). Staff click a date to pick it or see and remove its
+  holiday, and can move to any month, past ones included. The page opens on the current month with
+  today in light blue, and moves to the new day or month by itself (India time).
+- On a holiday the 2 AM copy and the solver create no visits for that centre. Add or remove a holiday
+  before 2 AM the day before: a day already copied or planned is not changed.
+- When adding a holiday over existing proposed, pending or confirmed sessions, staff see the
+  session count and must confirm before anything is saved. A changed booking list requires a
+  fresh review. Confirmation saves the holiday and cancels the affected sessions together
+  (CANCELLED_OTHER). Only the selected date and centre(s) are affected. The normal Zoho push
+  handles previously exported cancellations. Affected offers close and pending reminders stop.
+  Staff notify families manually until a holiday notification template is approved and integrated.
+  Removing the holiday does not restore cancelled sessions. The weekly timetable stays intact.
+- The calendar shows the holiday. Adding a visit by hand on that day gives a warning staff can override.
+- Storage: new table `centre_holidays`, created on the first save in an existing database.
+- Tests: `tests/test_fixed_copy.py` and `tests/test_main_root_workflow.py`.
+
+## Moving a visit: smallest change, every rule, History — 25 November 2026
+
+User decisions (24–25 Nov 2026): staff drag a visit to another time ("drag -> 9 am slot to 12 pm,
+then the rest should ... align properly like every rule should be followed"); the child's package
+moves together; when the time is busy the app finds the smallest change, using free sessions first;
+other families moved: "min number"; a parent who already said Yes: "yes if its necessary"; how far
+another child shifts: "most min change possible"; split a package: "Yes, with a warning"; another
+doctor of the same therapy: "No, the plan's doctor only"; WhatsApp: "keep the flow as it is now";
+History kept 30 days; an AI (Thanal's Azure deployment gpt-6.2-sol) suggests and explains; staff
+choose; Undo and "Reset to initial plan" are always available.
+
+- **Implemented — drag and confirm.** On the calendar staff drag a visit card to another time column,
+  confirm "Move … to …?", and see up to five checked options. Nothing changes until they press Apply.
+- **Implemented — every option keeps every rule.** Each option is checked against the whole day with
+  the planner's own validator (no doctor or child double-booked, same doctors as the plan, back to
+  back in the centre's session order, no lunch crossing, absences, family availability, centre
+  capacity) plus each doctor's shift sessions and working days. Visits that already started (or
+  times already past) never move, except for the grace below. A change is refused if the calendar
+  changed since the options were found.
+- **Implemented — 10-minute grace for a late child (decided 30 Nov 2026: "extend it to like 10 mins
+  more").** For the first 10 minutes after a session starts, staff may still drag that visit to a
+  later time (at 9:08 a child who has not come to 9:00 can be pushed to 9:40), and may still drop a
+  visit onto a session that began less than 10 minutes ago (9:45 onto 9:40). From minute 10 both
+  are locked again. The grace applies only to the visit being dragged: other children whose session
+  has started are never moved to make room, as they may already be in the room. The length is the
+  `MOVE_GRACE_MINUTES` setting (default 10; a typo falls back to 10). Undo and Reset keep the strict
+  rule. The AI's thinking time does not use up the grace (decided 30 Nov 2026): Apply judges the
+  dragged visit at the moment of the drag, as long as Apply is pressed within 5 minutes of the
+  options appearing. (Drag at 9:08, options at 9:10, Apply at 9:11: allowed.) After those 5
+  minutes, Apply judges the current time. Other children are always judged at the current time.
+- **Implemented — requested time first, then other suggestions (decided 27 Nov 2026: "our exact
+  timing should be shown first … at the bottom we can give the other suggestions … our main will be
+  11, 11.40 at bottom").** Up to three options at the exact requested time come first; the best one
+  is Recommended. Within each group options are ranked: no split, fewest other families, fewest
+  families who already said Yes, smallest time shift, closest to the requested time. Below them,
+  under "Other suggestions: nearby times that move fewer families", up to two nearby times
+  (starting within an hour of the time asked, like 11:00 → 11:40), shown only when they move fewer
+  other families than the best exact-time option (none when the exact time moves nobody). If no
+  way is found at the requested time, staff are told so and see up to three of the nearest times
+  that work, however far. The same plan offered twice is shown once. The AI searches for a whole visit, including reordered
+  therapies, nearby times and chains of moves across families. Moving a family who said Yes shows
+  "call the family".
+- **Implemented — the AI plans (decided 25 Nov 2026: "LLM needs to plan ! … look at the whole
+  whole session").** The AI receives the whole day for the centre (every doctor's sessions with
+  who is booked and FREE times, every child's visits, who said Yes, who cannot move), plans the
+  smallest change itself (including chains), tests each plan with a `check_plan` tool and returns up
+  to three plans with reasons. Every plan is checked against every rule before staff see it; if
+  none passes, the AI is told why and plans again within the time limit. Children are sent as
+  labels (C1, C2), never names or phone numbers. One shared deployment serves all centres; the
+  AI sees and may move only the dragged child's own centre (another centre's doctors and children
+  are never shown, and a plan naming them is rejected). Per-centre daily limit (300); every call
+  audited (`move_ai`, counts and timings only). A reply that is not the JSON asked for, or a
+  malformed tool call, is sent back to the AI to fix; any unexpected failure gives staff the plain
+  "AI is unavailable" message (never an error page) and is written to the app log. The database
+  connection is given back while the AI thinks. A drag that can never work is refused at once,
+  without asking the AI, with the reason: a time already past today ("That time has already
+  passed today"), a time the child is not available ("This child isn't available at 12:35 on this
+  day"), or a time none of the child's doctors work ("None of this child's doctors work at
+  12:35"). When the AI is still searching at the deadline (a hard or impossible time), staff see
+  "The AI could not find a plan in time. This time may not be possible; try a nearby time, or try
+  again." (not "unavailable").
+- **Implemented — AI only, no backup planner (decided 25 Nov 2026: "Dont use the backup planner ->
+  we will use the ai planner only").** Without an API key (`MOVE_AI_API_KEY`), or when the AI is
+  busy, over its daily limit, too slow, failing, or none of its plans keeps every rule, staff see a
+  plain message and nothing changes. There is no limit on how many other families a plan may move;
+  the AI is told to move as few as possible. Settings: `MOVE_AI_REASONING_EFFORT`,
+  `MOVE_AI_TIMEOUT_SECONDS` (default 90), `MOVE_AI_MAX_COMPLETION_TOKENS`, and
+  `MOVE_AI_DAILY_LIMIT_PER_CENTRE` (cost cap, 300); a typo in a number setting falls back to its
+  default. The API key is sent only to the configured URL (redirects are never followed).
+  The AI is called through Azure's Responses API (`/openai/v1/responses`, model `MOVE_AI_MODEL`,
+  default `gpt-6.2-sol`): checked 27 Nov 2026, Sol and Terra refuse tools with reasoning on
+  `/chat/completions`. An older chat-completions `MOVE_AI_URL` is converted automatically (its
+  deployment becomes the model). When Azure is briefly busy (HTTP 429 or 5xx) the call waits as
+  Azure asks (at most 5 seconds) and tries again, up to twice, within the deadline; the reason
+  for any refusal (HTTP code and Azure's message, no patient data) is logged and audited. No limit on how many drags are planned at the same time ("No limit", 25 Nov
+  2026): `MOVE_AI_CONCURRENCY_PER_CENTRE` and `MOVE_AI_CONCURRENCY_TOTAL` default to 0 (no limit) and
+  can be set later if ever needed. Two moves on the same day can still never clash: the second
+  Apply is refused if the calendar changed after its options were found.
+- **Implemented — last-resort split (26 Nov 2026).** After the AI reports that it found no
+  intact option, the server checks every same-day start for a whole visit in any therapy order
+  while keeping the other families in place. Only if that search also fails can the AI propose
+  separate times for the requesting child, with the original clinicians. Any validated intact
+  option takes priority. Other children's visits must stay together. The preview shows the
+  gap warning and **Apply split visit**. Apply rechecks the whole day and asks for a new
+  suggestion if the visit can now stay together.
+- **Implemented — move options expire after 15 minutes (26 Nov 2026).** Apply refuses
+  options that are 15 minutes old or older, even if there have been no changes to the calendar.
+- **Implemented — WhatsApp follows today's flow.** Moved families' open offers close and unsent
+  messages stop (as staff cancel does). Before 11:00 for the next day, the 11:00 message carries the
+  new times; after 11:00 the move is confirmed without a WhatsApp message and staff call the
+  families. The done screen just says "Saved." with each family's old → new time (and "had said
+  Yes"); a WhatsApp note appears only when a message will actually go (27 Nov 2026). There is no choice to make in the move, Undo or
+  Reset windows (decided 27 Nov 2026: "just click and apply"); staff pick an option and press
+  Apply. The 23:00 push and the 07:00 re-push send the new times to Zoho.
+- **Implemented — History, Undo, Reset.** Each saved plan (night plan or staff Generate), each move
+  and each undo/restore/reset stores a version of the day (workflow settings store, no new table),
+  kept 30 days, with the exact visits each change moved (from → to). **Undo reverses exactly one
+  change** (the one staff reviewed, or the latest not yet undone) and touches only the visits that
+  change moved; it is refused, with the reason, if any of them was cancelled, moved again or has
+  started since, so another staff member's change is never reversed by mistake. Pressing Undo again
+  goes further back (never "redo"). **Reset to initial plan** (renamed 27 Nov 2026: "it should be
+  like Reset to Initial Plan") uses the first recorded automatic 2 AM night plan for the date, even
+  after later staff saves or a retry; for a date with no recorded night plan (e.g. planned before
+  History existed) it uses the first version saved that day, the calendar before its first change,
+  so Reset always works once a day has changed. Reset first warns "This will put the whole day back
+  to the initial plan. Every change made since then will be undone. Are you sure you want to
+  proceed?" with Cancel / "Yes, reset" and nothing else (no list of visits); nothing changes unless
+  staff press Yes (decided 27 Nov 2026). Undo and Restore still list the visits that go back. History, the Undo button and the previews show the
+  child's name ("Moved <name> 13:15 → 13:55", or "Moved <name> 13:55: therapy order changed" when the
+  visit keeps its start and only its therapies swap); the stored versions keep only the patient code, never
+  names (decided 27 Nov 2026: "use real name always"). A preview shows which families
+  change first. Visits added or cancelled since, already started, or with another doctor stay as
+  they are. Everything is checked against the scheduling rules like a move.
+- **Implemented — the smallest change comes first.** AI plans that leave the requesting child at the
+  old time are rejected. Plans are always ranked by fewest families moved (then fewest who said Yes,
+  then the smallest time shift); the first is marked "Fewest changes", the AI's own pick is marked
+  "AI's pick", and the AI's reasons stay on every option.
+- **Implemented — WhatsApp result per family.** After a move each family shows what really happens:
+  "offer with the new times will go at 11 AM", "being sent now", or "no WhatsApp (no phone /
+  school child / confirmed without a message / already confirmed) — call the family". The daily AI
+  limit resets at midnight India time.
+- After a move the app lists the families to inform and offers the freed sessions to waiting
+  children (the existing empty-slot flow).
+- Not yet: moving a visit to another day (same-day moves only for now); typing requests in the
+  assistant chat.
+- Tests: `tests/test_visit_move.py` (free time moves the whole package only; busy time moves the
+  fewest families and every option passes the rules; Yes families warned; working days and started
+  visits respected; 11:00 message vs confirm without messaging; History, Undo and Reset; stale
+  and expired options refused; routes; original night plan survives a later staff save; AI ideas
+  checked, labels only, invalid ideas dropped, off/failing AI, daily limit; split offer, Apply
+  recheck and Undo).
+
 ## School children are scheduled only while "Add in schedule" is ticked — 24 November 2026
 
 User decision (24 Nov 2026): "for all people (S) and School children, we should implement a tick
@@ -311,7 +556,7 @@ session for others; the working day is 7:00 AM – 9:00 PM.
   session time in this doctor's shift. Choose one of their shift times." (user
   wording, 19 Nov 2026).
 - **Implemented — booked times stay visible, 18 Nov 2026.** Every booking shown on
-  the calendar keeps its time row, even after no shift uses that time any more
+  the calendar keeps its time column, even after no shift uses that time any more
   (e.g. 5:30 PM removed from the last shift that had it).
 - **Implemented — break changes, 18 Nov 2026.** Saving a shift that is in use, or
   removing one, lists upcoming back-to-back visits the change would split (e.g. a
@@ -366,6 +611,22 @@ session for others; the working day is 7:00 AM – 9:00 PM.
   clock overlaps, WhatsApp offers created with the real times and not sent, replies,
   same-centre replacement suggestions, Zoho rows built or held per time).
 
+## Weekly centre meetings — 3 December 2026
+
+- **Implemented.** Staff use **Meetings** below **Shifts** to select a centre, any
+  weekday from Monday to Saturday, and an existing therapy slot in that centre's
+  active shifts. A centre using the original timetable can choose any session in it.
+  A saved meeting repeats every week until removed. Each centre sets its own slots.
+- New therapies cannot start or run during a meeting at their centre. Daily and
+  weekly planning, automatic replacements, and staff moves and bookings respect the
+  block. A visit with multiple therapies must fit without using the meeting time.
+  A shift edit that changes session boundaries still leaves any time overlapping the
+  saved meeting reserved until staff remove the meeting.
+- Appointments already saved stay on the schedule. Meetings lists any overlapping
+  appointments still due, so staff can review them. A preview that places new therapy
+  in a newly reserved slot must be regenerated before saving.
+- Covered by `tests/test_meetings.py` and `tests/test_main_root_workflow.py`.
+
 ## Exact preferred start time — 16 November 2026
 
 User decision: "preffered time, should have all the time slots ! … suppose patient
@@ -409,8 +670,9 @@ so any number of days and any number of start times (this replaced the earlier
 - Picked days without times mean any time on those days; times without days
   apply every day. Nothing picked = no preference.
 - Weekly planning: every slot of a picked day scores a day bonus (300 + the time
-  score, ×100 reward = 30,000+ per visit), which outweighs uneven spacing (5,000
-  per day of deviation, R-15) but stays below meeting the weekly plan.
+  score, ×500 reward since 1 Dec 2026 = 150,000+ per visit), which outweighs uneven
+  spacing (5,000 per day of deviation, R-15) but stays below meeting the weekly plan
+  (1,000,000 per session). See "Preferences that actually win — 1 December 2026".
 - Daily planning (tomorrow only; Thanal nightly job and browser generator): a
   child is **not booked on a day staff did not pick while their remaining picked
   days this week can still hold every remaining visit**. When fewer days than
@@ -424,6 +686,34 @@ so any number of days and any number of start times (this replaced the earlier
   labels, older formats), `tests/test_scheduler.py` (several start times),
   `tests/test_preferred_days.py` (picked days beat even spacing; daily hold,
   release when fewer days than visits, full picked day, booking on a picked day).
+
+## Preferences that actually win — 1 December 2026
+
+User decisions: "can you try giving preffered times and days more weight(5x …), so
+that this works" and "when children come all their therapies should also be
+satisified … whats the point of them coming for one session, going , then coming
+the next day for next".
+
+- **Implemented — 5× weight.** `preference_reward` is 500 (was 100): an exact
+  preferred start is worth 50,000 per visit (each slot away 10,000 less) and a
+  picked day 150,000+. Both stay far below giving a child a session (1,000,000),
+  so a preference never costs anyone therapy.
+- **Implemented — the solver finishes.** CP-SAT runs with presolve on. On Thanal's
+  real Wednesday it reaches the best plan in about 15 seconds; before, presolve
+  was off and the search stopped at the 5-minute limit with a plan that mostly
+  ignored preferences (local test with the WED sheet: 9 of 98 children got their
+  time before, 48 after). If presolve finds no plan at all, the old fast settings
+  run as a fallback, so a plan is never worse than before.
+- **Implemented — fullest visit first.** A visit is always every therapy due that
+  day, back to back (unchanged). Within a week a child's fullest visit is booked
+  before the smaller follow-up visits, so a busy day never gives a child only part
+  of their plan while a fuller visit is still owed.
+- Checked locally on a copy of live (night plan for Wed 2 Dec): no doctor or child
+  double-booked, every visit back to back at one centre, every booked child got
+  every therapy due, 223 sessions (222 before).
+- Tests: `tests/test_scheduler.py`, `tests/test_preferred_days.py` (preferences),
+  `tests/test_visit_move.py` (its test day now pins the children's start times
+  with a preferred start, because every time is equally good there).
 
 ## Refresh from Zoho on the Clinical team page — 16 November 2026
 
@@ -479,6 +769,10 @@ through the normal 23:00 push.
   Confirmed (audit `flow_assumed_yes_unsent`) when its parent was never messaged
   and never replied, and the child is active. Visits whose offer was actually sent
   keep the existing rule (unanswered sent offers are assumed accepted at 23:00).
+  This also applies on a day that has **no offers at all**, such as a staff
+  timetable saved by hand (fixed 16 December 2026; before then such a day stayed
+  waiting and was not pushed). Test:
+  `tests/test_main_workflow.py::test_push_switch_confirms_a_day_that_has_no_offers_at_all`.
 - The preview (dry run) only counts them and changes nothing.
 - Cancelled and needs-rescheduling visits are unchanged: a visit released before
   its first push is never sent; one released after is updated to Cancelled.
@@ -662,7 +956,11 @@ Every day's work prepares **tomorrow** (Asia/Kolkata). Times are IST.
   saves nothing and leaves a "Night plan failed — nothing saved" staff alert; an
   incomplete save (held centre/children) leaves a "needs review" alert. Inputs that
   change mid-search are planned again once. A run that already saved tomorrow does
-  nothing. Live messaging without timed templates is refused, so offers can never go
+  nothing. **Staff-list days** (user, 17 Dec 2026): days whose schedule staff supplied
+  themselves are listed in the `staff_timetable_days` setting, and the night plan never
+  plans any of them, however many there are (test
+  `test_night_plan_never_plans_a_day_staff_supplied_even_with_several_such_days`).
+  Live messaging without timed templates is refused, so offers can never go
   out at 02:00. The job never sends a message.
 - **Weekend:** Sunday is closed. The Saturday-night plan and the Saturday 23:00 /
   Sunday 07:00 pushes do nothing. Sunday's 02:00 run plans Monday, so Monday's
@@ -810,6 +1108,25 @@ newest plan is invalid. Renewals/removals retire demand without changing existin
 bookings, attendance or old prescription links; affected saved visits get review
 items. Staff-controlled patient eligibility is preserved. A previously imported
 child missing a valid scoped plan is held for source review, not silently deleted.
+
+Doctor or centre changed in Zoho (user decision, 16 December 2026): a change on a
+plan that already has bookings no longer stops the whole refresh. The old plan line
+is retired (its booked history stays valid on it) and a new line with the new doctor
+or centre is planned from tomorrow. Saved visits from tomorrow on move to the new
+doctor when that doctor is active, at the same centre, works that session and is free
+at that clock time; otherwise they stay and staff are asked to rebook them. A centre
+change never moves a visit by itself. Past and today's visits never change. Open
+offers are refreshed so replies still match (the parent's message names no doctor).
+Staff get one note per change ("Doctor changed for X: A → B from <day>. N moved,
+M need rebooking"). A Registration ID changed in Zoho, or one already used by
+another registration, is a staff alert for that child only: their plan is not
+updated and they get no new bookings until it is confirmed; the refresh carries on.
+A "Reserve anyway" booking outside the plan keeps its app-only placeholder plan line
+(inactive, no Zoho plan, no demand); the refresh ignores such lines and never stops
+because of them (17 December 2026, `test_off_plan_booking_placeholder_never_stops_the_refresh`).
+Covered by the `test_doctor_change_*`, `test_past_visits_never_move_when_the_doctor_changes`
+and `test_registration_id_change_is_an_alert_and_the_refresh_carries_on` tests in
+`tests/test_thanal_daily_sync.py`.
 
 Bad current plans create source review items and yield partial=true; valid plans
 still import, but the previous successful checkpoint is retained. Each subsequent
@@ -1513,7 +1830,12 @@ automatically queues offers for all still-proposed visits on that date **only
 when it is tomorrow in Asia/Kolkata**. Saving today or a later date queues no
 offers; there is no clock-triggered publication when that date becomes tomorrow.
 Previewing still sends nothing. Existing pending/confirmed/completed visits are
-not republished. One continuous visit receives one offer covering its therapies.
+not republished. Each child receives one offer per day (per centre) covering all of
+that day's proposed therapies, in clock order, even when the day has two visits
+separated by a gap (e.g. a staff timetable with morning and afternoon sessions).
+The visits themselves stay separate and back-to-back; only the message is combined.
+YES confirms every listed visit; "cannot attend" releases the whole day. Covered by
+`tests/test_flow_test.py::test_child_with_two_visits_in_a_day_gets_one_offer`.
 Saving appointments, creating offers and queuing jobs commit together; missing
 parent phone bindings reject the save without partial bookings or messages.
 Closed contact windows no longer block the save: those offers are committed as
@@ -1567,7 +1889,7 @@ The dashboard shows per-recipient readiness. START itself changes no appointment
 Session offers greet the explicitly configured coworker name, falling back to
 the fictional patient's name. They state the published therapy, weekday/date,
 centre and each session's Indian local time. A continuous visit lists all its
-therapies in one message; names are never inferred from a WhatsApp profile.
+therapies in one message, as do a child's separate visits on the same day; names are never inferred from a WhatsApp profile.
 The test label and visit reference remain present. Copy changes do not alter
 appointment generation or reply-button payloads.
 Optional `FLOW_TEST_MESSAGE_MODE=template` retains proactive offers through a
@@ -1804,6 +2126,18 @@ The 19-table test schema supports the doctor's primary department/branch without
 needing extra mapping tables. Missing optional mapping tables grant no additional
 capabilities or branch assignments; mismatch warnings still apply. This path is
 also covered by `tests/test_flow_test_readiness.py`.
+
+Therapy from the child's plan (16 December 2026): a doctor column offers the doctor's
+own Zoho department, which is often an "… Assessment" (e.g. Occupational Therapy
+Assessment) while children's plans name the "… Session" the doctor gives. When the
+cell still carries that default and it is not in the child's plan, the booking uses
+the child's planned therapy with this doctor; failing that, a planned therapy this
+doctor gives other children; with several, the one the child still needs most this
+week. A therapy staff picked on purpose (Filters → Therapy) is kept as chosen. If
+nothing in the plan fits, the "not in the plan" warning still applies. A therapy a
+doctor is planned to give in any active plan counts as one of their capabilities.
+Covered by `test_empty_slot_books_the_childs_planned_therapy_not_the_doctors_zoho_label`
+and `test_empty_slot_keeps_the_warning_when_nothing_in_the_plan_fits`.
 
 The same weekly-target, continuity, availability, and conflict warnings apply. Doctor
 capability/branch mismatches and a date outside the Monday–Saturday week also warn.

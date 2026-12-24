@@ -278,17 +278,122 @@ def test_unrelated_invalid_consultant_does_not_block_valid_current_plan(flow, re
     assert count(flow, Therapist) == 1 and count(flow, TreatmentRequirement) == 2
 
 
-def test_identity_failure_rolls_back_masters_and_checkpoint(flow, reports):
+def test_registration_id_change_is_an_alert_and_the_refresh_carries_on(flow, reports):
+    """16 Dec 2026: a changed Registration ID no longer stops the whole midnight refresh."""
     apply_snapshot(flow, reports, window=FIRST)
     with flow.sessions.begin() as session:
         mapping = session.get(FlowSetting, "thanal_registration_identity_map")
         mapping.value = json.dumps({"100": "OTHER-CODE"})
-    reports["All_Consultants"][0]["Status"] = "Inactive"
-    with pytest.raises(ValueError, match="identity review"):
-        apply_snapshot(flow, reports, window=SECOND)
+    reports[PLANS][0]["Schedule"][0]["Per_Week"] = "3"
+    apply_snapshot(flow, reports, window=SECOND)
     with flow.sessions() as session:
-        assert session.scalar(select(Therapist.active))
-        assert json.loads(session.get(FlowSetting, CHECKPOINT_KEY).value) == FIRST["to"]
+        assert json.loads(session.get(FlowSetting, CHECKPOINT_KEY).value) == SECOND["to"]
+        alert = session.scalar(select(FlowInbox).where(FlowInbox.reason == "Registration ID changed in Zoho"))
+        assert alert and "FAKE-1" in alert.text and "OTHER-CODE" in alert.text
+        # That child's plan is left as it was until staff confirm the ID.
+        assert {r.sessions_per_week for r in session.scalars(select(TreatmentRequirement))} == {2}
+
+
+def _second_doctor(reports, status="Active"):
+    reports["All_Consultants"].append({"ID": "202", "Name": "Second fictional clinician", "Status": status,
+        "Branch": {"ID": "10", "Branch_Name": BRANCH}, "Consultation_Type": "Full-Time",
+        "Consultations": [{"ID": "20", "Value": "Speech"}, {"ID": "21", "Value": "Occupational"}]})
+
+
+def _booking_check(flow, day):
+    from database.repository import load_daily_scheduling_problem
+    from scheduling.cp_sat_scheduler import location_partitions
+    from scheduling.schedule_validator import validate_schedule
+    with flow.sessions() as session:
+        problem = load_daily_scheduling_problem(session, day)
+        return [i.code for part in (location_partitions(problem) or [problem])
+                for i in validate_schedule(part, part.pinned)[0]]
+
+
+def test_doctor_change_in_zoho_moves_saved_visits_from_tomorrow_and_never_stops_the_refresh(flow, reports):
+    """16 Dec 2026: a new doctor on a booked plan applies from tomorrow; the refresh carries on."""
+    _second_doctor(reports)
+    apply_snapshot(flow, reports, window=FIRST)
+    day = flow.next_offer_date()
+    flow.generate(day)
+    with flow.sessions() as session:
+        speech = session.scalar(select(TreatmentRequirement).where(TreatmentRequirement.source_plan_id == "300",
+                                                                   TreatmentRequirement.sequence_order == 0))
+        booked = [a.id for a in session.scalars(select(Appointment).where(
+            Appointment.treatment_requirement_id == speech.id, Appointment.date == day))]
+    assert booked
+    reports[PLANS][0]["Schedule"][0]["Consultant"] = {"ID": "202"}
+    apply_snapshot(flow, reports, window=SECOND)
+    with flow.sessions() as session:
+        assert json.loads(session.get(FlowSetting, CHECKPOINT_KEY).value) == SECOND["to"]
+        new_doctor = session.scalar(select(Therapist).where(Therapist.therapist_code == "ZC-202"))
+        lines = list(session.scalars(select(TreatmentRequirement).where(
+            TreatmentRequirement.source_plan_id == "300", TreatmentRequirement.department_id == speech.department_id)))
+        active = [r for r in lines if r.active]
+        assert len(active) == 1 and active[0].assigned_therapist_id == new_doctor.id
+        assert not session.get(TreatmentRequirement, speech.id).active  # history stays on the old line
+        for ident in booked:
+            visit = session.get(Appointment, ident)
+            assert (visit.therapist_id, visit.treatment_requirement_id) == (new_doctor.id, active[0].id)
+        note = session.scalar(select(FlowInbox).where(FlowInbox.reason == "Doctor changed in Zoho"))
+        assert note and f"{len(booked)} saved visit(s) moved, 0 need rebooking" in note.text
+    assert _booking_check(flow, day) == []
+    apply_snapshot(flow, reports, window={"from": SECOND["to"], "to": "2026-11-10T00:00:00Z"})
+    assert count(flow, TreatmentRequirement) == len(lines) + 1  # running again adds nothing
+
+
+def test_doctor_change_keeps_visits_the_new_doctor_cannot_take_and_asks_staff(flow, reports):
+    _second_doctor(reports)
+    apply_snapshot(flow, reports, window=FIRST)
+    day = flow.next_offer_date()
+    flow.generate(day)
+    with flow.sessions.begin() as session:
+        session.scalar(select(Therapist).where(Therapist.therapist_code == "ZC-202")).active = False
+        old_doctor = session.scalar(select(Therapist).where(Therapist.therapist_code == "ZC-200")).id
+    reports[PLANS][0]["Schedule"][0]["Consultant"] = {"ID": "202"}
+    apply_snapshot(flow, reports, window=SECOND)
+    with flow.sessions() as session:
+        assert all(a.therapist_id == old_doctor for a in session.scalars(select(Appointment)))
+        note = session.scalar(select(FlowInbox).where(FlowInbox.reason == "Doctor changed in Zoho"))
+        assert note and "0 saved visit(s) moved" in note.text and "need rebooking:" in note.text
+    assert _booking_check(flow, day) == []
+
+
+def test_past_visits_never_move_when_the_doctor_changes(flow, reports):
+    _second_doctor(reports)
+    apply_snapshot(flow, reports, window=FIRST)
+    day = flow.next_offer_date()
+    flow.generate(day)
+    flow.next_offer_date = lambda: date(2026, 11, 12)  # the booked day is now in the past
+    reports[PLANS][0]["Schedule"][0]["Consultant"] = {"ID": "202"}
+    apply_snapshot(flow, reports, window=SECOND)
+    with flow.sessions() as session:
+        old_doctor = session.scalar(select(Therapist.id).where(Therapist.therapist_code == "ZC-200"))
+        assert all(a.therapist_id == old_doctor for a in session.scalars(select(Appointment)))
+
+
+def test_off_plan_booking_placeholder_never_stops_the_refresh(flow, reports):
+    """17 Dec 2026: a "Reserve anyway" booking outside the plan leaves an app-only placeholder line;
+    the refresh must carry on and leave that line and its booking untouched."""
+    apply_snapshot(flow, reports, window=FIRST)
+    with flow.sessions.begin() as session:
+        child = session.scalar(select(Patient).where(Patient.patient_code == "FAKE-1"))
+        planned = session.scalar(select(TreatmentRequirement).where(TreatmentRequirement.patient_id == child.id))
+        placeholder = TreatmentRequirement(patient_id=child.id, department_id=planned.department_id,
+                                           assigned_therapist_id=planned.assigned_therapist_id,
+                                           location_id=planned.location_id, sessions_per_week=0, sequence_order=0,
+                                           active=False, source_status="ADMIN_RESERVATION_ONLY")
+        session.add(placeholder)
+        session.flush()
+        placeholder_id = placeholder.id
+    reports[PLANS][0]["Schedule"][0]["Per_Week"] = "3"
+    result = apply_snapshot(flow, reports, window=SECOND)
+    assert not result["partial"]
+    with flow.sessions() as session:
+        assert json.loads(session.get(FlowSetting, CHECKPOINT_KEY).value) == SECOND["to"]
+        kept = session.get(TreatmentRequirement, placeholder_id)
+        assert kept.source_status == "ADMIN_RESERVATION_ONLY" and not kept.active and kept.source_plan_id is None
+        assert 3 in {r.sessions_per_week for r in session.scalars(select(TreatmentRequirement))}
 
 
 def test_stale_checkpoint_and_out_of_scope_branch_are_rejected(flow, reports):

@@ -74,6 +74,38 @@ def test_several_preferred_start_times_use_any_free_one(base_problem):
     assert result.appointments[0].slot_index == 5
 
 
+def monday_only(problem):
+    problem.therapist_availability = {key for key in problem.therapist_availability if key[1] == 0}
+    return problem
+
+
+def test_a_full_day_never_gives_a_child_only_part_of_their_plan(base_problem):
+    # Child 1: OT twice + ST once a week, so the first visit is OT 9:00 then ST 9:40. Child 2
+    # also needs that one ST time. Giving child 2 the ST time and child 1 only OT would book as
+    # many sessions, but child 1 would come for part of their plan: the full visit wins.
+    problem = base_problem([req(1, 1, 1, 1, frequency=2, order=0), req(2, 1, 2, 2, order=1),
+                            req(3, 2, 2, 2)])
+    problem.therapist_availability = {(1, 0, 0), (2, 0, 1)}
+
+    result = generate_weekly_schedule(problem)
+
+    assert_valid(result)
+    assert sorted((a.patient_id, a.therapist_id, a.slot_index) for a in result.appointments) == [
+        (1, 1, 0), (1, 2, 1)]
+
+
+def test_a_doctor_away_all_week_does_not_stop_the_childs_other_therapy(base_problem):
+    # The ST doctor does not work at all this run, so the full visit is impossible:
+    # child 1 still comes for OT.
+    problem = monday_only(base_problem([req(1, 1, 1, 1, frequency=2, order=0), req(2, 1, 2, 2, order=1)]))
+    problem.therapist_availability = {key for key in problem.therapist_availability if key[0] != 2}
+
+    result = generate_weekly_schedule(problem)
+
+    assert_valid(result)
+    assert [(a.patient_id, a.therapist_id) for a in result.appointments] == [(1, 1)]
+
+
 def test_scheduler_never_places_new_visits_before_the_run_day(base_problem):
     problem = base_problem([req(1, 1, 1, 1)])
     problem.planning_start_date = date(2026, 9, 10)
