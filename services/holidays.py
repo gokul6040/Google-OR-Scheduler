@@ -129,17 +129,24 @@ def add_holiday(session: Session, body: dict, *, actor: str, today: date | None 
                                  user=(actor or "staff")[:80], old_value=old,
                                  new_value=json.dumps({"status": item.status.value, "holiday": name})))
         close_cancelled_offers(session, items, flow)
-    session.add(CentreHoliday(date=day, location_id=location_id, name=name, created_by=(actor or "staff")[:120]))
+    holiday = CentreHoliday(date=day, location_id=location_id, name=name, created_by=(actor or "staff")[:120])
+    session.add(holiday)
+    session.flush()
     session.add(AuditLog(action="holiday_added", entity=f"date:{day}", user=(actor or "staff")[:80],
-                         new_value=json.dumps({"locationId": location_id, "name": name})))
+                         new_value=json.dumps({"locationId": location_id, "name": name,
+                                               "holidayId": holiday.id, "createdAt": holiday.created_at.isoformat(),
+                                               "patientIds": sorted({item.patient_id for item in items})})))
     session.flush()
 
 
-def remove_holiday(session: Session, holiday_id: object, *, actor: str) -> None:
+def remove_holiday(session: Session, holiday_id: object, *, actor: str, flow=None) -> None:
     row = session.get(CentreHoliday, holiday_id) if type(holiday_id) is int and table_present(session) else None
     if row is None:
         raise ValueError("This holiday was already removed. Refresh the page.")
     session.add(AuditLog(action="holiday_removed", entity=f"date:{row.date}", user=(actor or "staff")[:80],
                          old_value=json.dumps({"locationId": row.location_id, "name": row.name})))
+    if flow is not None:
+        from services.holiday_notices import review_removal
+        review_removal(flow, session, row)
     session.delete(row)
     session.flush()

@@ -1,5 +1,22 @@
 # Therapy Scheduler Rules
 
+## Clinical Team weekly workload
+
+- **Implemented.** For a centre using Fixed Schedule, the selected Monday–Saturday week
+  includes eligible future timetable sessions from the activation date. Saved calendar
+  appointments take precedence. Once a centre's day is copied, or the day arrives, only
+  calendar records count for that date. Cancellations, replacements and moves do not
+  restore the old slot or double-count the new one. A new week uses its own effective entries.
+- Capacity is the clinician's shift sessions on their working days. Holidays, centre
+  meetings and full or partial clinician leave remove the affected time from both counts.
+  Child absence removes projected bookings only. Approved bookings outside the clinician's
+  configured hours count as work and are flagged without increasing normal capacity.
+  The percentage may exceed 100%. Zero capacity displays a dash.
+- Other centres retain the calendar-only count and six days of shift capacity. This display
+  never creates visits, changes the weekly schedule, queues messages or exports to Zoho.
+- Tests in `tests/test_clinical_workload.py`, `tests/clinical_workload.test.cjs` and
+  `tests/test_web_app.py`.
+
 ## Bilingual WhatsApp message with Help — 24 December 2026
 
 User decisions (24 Dec 2026): the daily message uses the approved template `eic_daily_therapy`
@@ -110,13 +127,22 @@ repeats every week. Each centre fills its own. Staff change it in a **Fixed Sche
   holiday, and can move to any month, past ones included. The page opens on the current month with
   today in light blue, and moves to the new day or month by itself (India time).
 - On a holiday the 2 AM copy and the solver create no visits for that centre. Add or remove a holiday
-  before 2 AM the day before: a day already copied or planned is not changed.
+  before 2 AM the day before to avoid the initial copy. Later closures require review of existing bookings.
 - When adding a holiday over existing proposed, pending or confirmed sessions, staff see the
   session count and must confirm before anything is saved. A changed booking list requires a
   fresh review. Confirmation saves the holiday and cancels the affected sessions together
   (CANCELLED_OTHER). Only the selected date and centre(s) are affected. The normal Zoho push
   handles previously exported cancellations. Affected offers close and pending reminders stop.
-  Staff notify families manually until a holiday notification template is approved and integrated.
+  The main timed WhatsApp worker, when live with MAIN_WORKFLOW_FIXED_WHATSAPP_ENABLED=true,
+  checks tomorrow's closures every 30 seconds from 11 AM IST. It queues therapy_cancellation_template
+  (en, no parameters or buttons) once per phone and date for active children on that weekday's
+  effective fixed timetable in closed centres, plus bookings cancelled by the holiday save.
+  Newly saved closures retain affected patient IDs in the holiday audit for one-off visits.
+  Normal school messaging exclusions, opt-outs and contact verification apply. If another session
+  remains for the family, staff review it instead of sending a misleading blanket cancellation.
+  Recheck eligibility before sending. Never send on the holiday itself. While off, staff notify
+  families directly. Removal stops pending notices and flags possible prior sends for staff follow-up.
+  No automatic reinstatement message is sent. Covered by tests/test_holiday_notices.py.
   Removing the holiday does not restore cancelled sessions. The weekly timetable stays intact.
 - The calendar shows the holiday. Adding a visit by hand on that day gives a warning staff can override.
 - Storage: new table `centre_holidays`, created on the first save in an existing database.

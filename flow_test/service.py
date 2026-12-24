@@ -44,7 +44,7 @@ from services.parent_response_service import (
     process_daily_responses, record_parent_response, weekly_progress,
 )
 from services.whatsapp_service import (
-    send_reply_buttons, send_template_message, send_text_message,
+    HOLIDAY_TEMPLATE, send_reply_buttons, send_template_message, send_text_message,
     sender_settings_from_environment, WhatsAppConfigurationError,
 )
 from services.therapy_schedule_template import (
@@ -59,7 +59,7 @@ from services.school_messaging import is_school_name, school_messaging_on, schoo
 from flow_test.models import FlowContactWindow, FlowInbox, FlowJob, FlowOffer, FlowOfferAppointment, FlowSetting
 from flow_test.performance_schema import SOURCE_VERSION_KEY, source_version_for
 from flow_test.storage import TEST_TABLES, create_test_engine, initialize_test_tables
-from flow_test.reliability import Reliability, PAUSE_KEY
+from flow_test.reliability import Reliability, PAUSE_KEY, OUTBOUND
 
 
 ROOT = Path(__file__).resolve().parent
@@ -230,6 +230,8 @@ class TestTransport:
                     tuple(f"{payload.get('button_prefix', 'ft')}:{payload['token']}:{action}"
                           for action in TEMPLATE_BUTTONS.get(configured, ("YES", "NO", "HELP"))),
                 )
+        elif kind == "HOLIDAY":
+            result = send_template_message(self.sender, recipient, HOLIDAY_TEMPLATE, "en", ())
         else:
             result = send_text_message(self.sender, recipient, payload["text"])
         return str(result["messages"][0]["id"])
@@ -1045,7 +1047,7 @@ class FlowTest(Reliability):
                         if reset_cutoff is not None:
                             known_message = session.scalar(select(FlowJob.id).where(
                                 FlowJob.message_id == status.get("id"),
-                                FlowJob.kind.in_(("OFFER", "TEXT")),
+                                FlowJob.kind.in_(OUTBOUND),
                             ).limit(1))
                             if known_message is None:
                                 continue
@@ -1323,6 +1325,9 @@ class FlowTest(Reliability):
         """Validate a claimed outbound job before any network request."""
         from flow_test.zoho_import import reconciliation_required
 
+        if job.kind == "HOLIDAY":
+            from services.holiday_notices import prepare_notice
+            return prepare_notice(self, session, job, payload)
         offer = session.get(FlowOffer, payload["token"])
         if offer is None:
             raise ValueError("Offer no longer exists")
@@ -1508,7 +1513,7 @@ class FlowTest(Reliability):
 
     def _failed_job(self, job_id: int, kind: str, exc: Exception) -> None:
         with self.sessions.begin() as session:
-            if kind in {"OFFER", "TEXT"}:
+            if kind in OUTBOUND:
                 job = session.get(FlowJob, job_id)
                 self._record_send_failure(session, job, exc)
                 self._pace_recipient(session, json.loads(job.payload))
@@ -1537,7 +1542,7 @@ class FlowTest(Reliability):
             return
         payload = json.loads(job.payload)
         offer = session.get(FlowOffer, payload["token"]) if payload.get("token") else None
-        session.add(FlowInbox(event_key=key, patient_code=offer.patient_code if offer else None,
+        session.add(FlowInbox(event_key=key, patient_code=offer.patient_code if offer else payload.get("patientCodes", [None])[0],
                     reason="WhatsApp send needs staff review",
                     text="Delivery unknown. The provider may have accepted this message. Check delivery before taking action; it will not be resent automatically. Booking unchanged."))
 
@@ -1550,9 +1555,10 @@ class FlowTest(Reliability):
         original.error = "Meta reported a delivery failure." + code_text
         key = f"delivery:{original.event_key}"
         if session.scalar(select(FlowInbox.id).where(FlowInbox.event_key == key)) is None:
-            offer = session.get(FlowOffer, json.loads(original.payload).get("token"))
+            payload = json.loads(original.payload)
+            offer = session.get(FlowOffer, payload["token"]) if payload.get("token") else None
             session.add(FlowInbox(
-                event_key=key, patient_code=offer.patient_code if offer else None,
+                event_key=key, patient_code=offer.patient_code if offer else payload.get("patientCodes", [None])[0],
                 reason="WhatsApp delivery failed — staff review",
                 text="Meta reported a delivery failure." + code_text +
                      " Review delivery and contact the family before taking action. "
@@ -1597,7 +1603,7 @@ class FlowTest(Reliability):
                             # A webhook can arrive before the HTTP response is
                             # saved. Retain it while a send to this parent is active.
                             active = list(session.scalars(select(FlowJob).where(
-                                FlowJob.status == "PROCESSING", FlowJob.kind.in_(("OFFER", "TEXT")))))
+                                FlowJob.status == "PROCESSING", FlowJob.kind.in_(OUTBOUND))))
                             if any(json.loads(item.payload).get("recipient") == payload.get("recipient_id") for item in active):
                                 job.status = "QUEUED"
                                 job.next_attempt_at = datetime.utcnow() + timedelta(seconds=1)
@@ -1731,10 +1737,12 @@ class FlowTest(Reliability):
 
     def queue_template_reminders(self) -> int:
         """Queue due reminders; sending remains the existing worker's job."""
-        return queue_daily_reminders(self)
+        from services.holiday_notices import queue_notices
+        reminders = queue_daily_reminders(self)
+        return reminders + queue_notices(self)
 
     def _dispatch_batch(self, size: int, job_id: int | None = None,
-                        *, kinds: tuple = ("OFFER", "TEXT"), acknowledgments: bool = False) -> int:
+                        *, kinds: tuple = OUTBOUND, acknowledgments: bool = False) -> int:
         # Only this mutex spans network I/O. Calendar/read/reply operations use
         # the short workflow mutex instead; reset explicitly takes both.
         with (self.ack_sender_lock if acknowledgments else self.sender_lock):

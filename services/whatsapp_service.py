@@ -155,6 +155,9 @@ def webhook_event_summary(payload: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+HOLIDAY_TEMPLATE = "therapy_cancellation_template"
+
+
 def template_message_payload(
     recipient: str,
     template_name: str,
@@ -172,6 +175,13 @@ def template_message_payload(
     normalized_language = language.strip()
     if not normalized_language:
         raise WhatsAppConfigurationError("Template language is required")
+    if normalized_template_name == HOLIDAY_TEMPLATE:
+        if body_parameters or quick_reply_payloads:
+            raise WhatsAppConfigurationError("Holiday notices have no variables or buttons")
+        return {
+            "messaging_product": "whatsapp", "to": normalized_recipient, "type": "template",
+            "template": {"name": HOLIDAY_TEMPLATE, "language": {"code": normalized_language}},
+        }
     if not body_parameters:
         raise WhatsAppConfigurationError("At least one template body parameter is required")
     if any(not value.strip() for value in body_parameters):

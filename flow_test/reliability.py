@@ -13,7 +13,7 @@ from flow_test.models import FlowInbox, FlowJob, FlowOffer, FlowSetting
 from services.whatsapp_service import WhatsAppConfigurationError, WhatsAppDeliveryError
 
 
-OUTBOUND = ("OFFER", "TEXT")
+OUTBOUND = ("OFFER", "TEXT", "HOLIDAY")
 PAUSE_KEY = "whatsapp_configuration_pause"
 
 
@@ -42,9 +42,10 @@ class Reliability:
         key = f"attention:{job.event_key}:{reason}"
         item = session.scalar(select(FlowInbox).where(FlowInbox.event_key == key))
         if item is None:
-            token = json.loads(job.payload).get("token")
+            payload = json.loads(job.payload)
+            token = payload.get("token")
             offer = session.get(FlowOffer, token) if token else None
-            session.add(FlowInbox(event_key=key, patient_code=offer.patient_code if offer else None,
+            session.add(FlowInbox(event_key=key, patient_code=offer.patient_code if offer else payload.get("patientCodes", [None])[0],
                                   reason=reason, text=message + " Booking unchanged."))
         elif reopen and item.resolved:
             item.resolved, item.text = 0, message + " Booking unchanged."

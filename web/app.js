@@ -1457,6 +1457,16 @@ function openTherapistStatusDialog(therapist, onSaved) {
   (reason || cancel).focus();
 }
 
+function teamWorkload({ appointments, capacity, outsideWorkHours = 0 }) {
+  const percent = capacity > 0 ? Math.round(appointments * 100 / capacity) : null;
+  const warning = outsideWorkHours
+    ? `<small class="team-hours-note">${outsideWorkHours} outside working hours</small>` : "";
+  return `<div class="team-workload">
+    <div><span>${appointments} / ${capacity ?? "—"}</span><strong>${percent === null ? "—" : percent + "%"}</strong></div>
+    <div class="progress-track" aria-hidden="true"><div class="progress-fill" style="width:${Math.min(100, percent ?? 0)}%"></div></div>
+    ${warning}</div>`;
+}
+
 function renderTeamView() {
   const root = $("#view-team");
   if (!teamDirectory || !$("#teamSearch", root)) return;
@@ -1489,15 +1499,15 @@ function renderTeamView() {
   $("#teamFooter", root).textContent = `Showing ${matches.length ? start + 1 : 0}–${Math.min(start + TEAM_PAGE_SIZE, matches.length)} of ${matches.length.toLocaleString("en-IN")} · week of ${formatDate(parseLocalDate(teamDirectory.weekStart), { day: "numeric", month: "long", year: "numeric" })}`;
   $("#teamPrev", root).disabled = teamPage === 1;
   $("#teamNext", root).disabled = teamPage === pages;
-  $("tbody", root).innerHTML = rows.length ? rows.map((item) => { const capacityLabel = item.capacity == null ? "Not supplied" : item.capacity; const utilization = item.capacity ? Math.min(100, Math.round(item.appointments / item.capacity * 100)) : 0; return `<tr data-open-therapist="${item.id}"><td class="team-pick-cell"><input type="checkbox" data-team-pick="${item.id}" ${teamSelection.has(item.id) ? "checked" : ""} aria-label="Select ${escapeHtml(item.name)}"></td><td><button type="button" class="patient-open-button person-cell" data-therapist-details="${item.id}" aria-label="Open details for ${escapeHtml(item.name)}"><span class="avatar">${escapeHtml(initials(item.name))}</span><span><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.code)}</small>${item.schoolGoing ? '<span class="school-going-tag">School going</span>' : ""}${therapistWorkDays(item).length < 6 ? `<span class="work-days-tag">${escapeHtml(workDaysLabel(therapistWorkDays(item)))}</span>` : ""}</span></button></td><td>${escapeHtml(item.department)}</td><td>${escapeHtml(item.location)}</td><td class="team-shift-cell">${teamShiftCell(item)}</td><td><div style="display:flex;align-items:center;gap:10px"><div class="progress-track"><div class="progress-fill" style="width:${utilization}%"></div></div><span style="white-space:nowrap">${item.appointments} / ${capacityLabel}</span></div></td><td><button class="status-pill patient-status-button ${item.active ? "status-confirmed" : "status-needs_rescheduling"}" type="button" data-therapist-status="${item.id}" aria-haspopup="dialog" aria-label="${item.active ? "Active" : "Inactive"} — change scheduling status for ${escapeHtml(item.name)}">${item.active ? "Active" : "Inactive"} ${icon("chevron-right")}</button></td></tr>`; }).join("")
+  $("tbody", root).innerHTML = rows.length ? rows.map((item) => { return `<tr data-open-therapist="${item.id}"><td class="team-pick-cell"><input type="checkbox" data-team-pick="${item.id}" ${teamSelection.has(item.id) ? "checked" : ""} aria-label="Select ${escapeHtml(item.name)}"></td><td><button type="button" class="patient-open-button person-cell" data-therapist-details="${item.id}" aria-label="Open details for ${escapeHtml(item.name)}"><span class="avatar">${escapeHtml(initials(item.name))}</span><span><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.code)}</small>${item.schoolGoing ? '<span class="school-going-tag">School going</span>' : ""}${therapistWorkDays(item).length < 6 ? `<span class="work-days-tag">${escapeHtml(workDaysLabel(therapistWorkDays(item)))}</span>` : ""}</span></button></td><td>${escapeHtml(item.department)}</td><td>${escapeHtml(item.location)}</td><td class="team-shift-cell">${teamShiftCell(item)}</td><td>${teamWorkload(item)}</td><td><button class="status-pill patient-status-button ${item.active ? "status-confirmed" : "status-needs_rescheduling"}" type="button" data-therapist-status="${item.id}" aria-haspopup="dialog" aria-label="${item.active ? "Active" : "Inactive"} — change scheduling status for ${escapeHtml(item.name)}">${item.active ? "Active" : "Inactive"} ${icon("chevron-right")}</button></td></tr>`; }).join("")
     : '<tr><td colspan="7">No clinicians match your search and filters.</td></tr>';
   bindTeamShiftControls(root, rows);
   $$("[data-therapist-status]", root).forEach(button => button.addEventListener("click", () => {
     const therapist = rows.find(item => String(item.id) === button.dataset.therapistStatus);
     if (!therapist) return;
-    openTherapistStatusDialog(therapist, () => {
-      renderTeamView();
-      ($(`[data-therapist-status="${therapist.id}"]`, root) || $("#teamSearch", root)).focus();
+    openTherapistStatusDialog(therapist, async () => {
+      await loadTeamView();
+      ($(`[data-therapist-status="${therapist.id}"]`, root) || $("#teamSearch", root))?.focus();
     });
   }));
   $$("[data-therapist-details]", root).forEach(button => button.addEventListener("click", () => {
@@ -1593,7 +1603,8 @@ function openTherapistDetails(therapist) {
           });
           therapist.schoolGoing = result.schoolGoing;
         }
-        renderTeamView();
+        if (daysChanged) await loadTeamView();
+        else renderTeamView();
         toast("Clinician saved", [
           daysChanged ? `Working days: ${workDaysLabel(therapist.workDays)}. New plans book them only on these days.` : "",
           schoolChanged ? (therapist.schoolGoing ? "Marked school going: not scheduled from the next plan." : "No longer school going: scheduled again from the next plan.") : "",
@@ -1895,7 +1906,7 @@ function renderHolidaysView(data) {
       <section class="panel" aria-labelledby="addHolidayTitle">
         <div class="panel-header"><h2 id="addHolidayTitle">Add a holiday</h2></div>
         <form class="panel-body meeting-form" id="holidayForm">
-          <p>No new visits are created for the centre on this day. Add it before 2 AM the day before.</p>
+          <p>Automatic scheduling skips holidays. With WhatsApp and Fixed Schedule messaging enabled, affected families get one cancellation notice per number from 11 AM the day before. If messaging is off, notify them directly.</p>
           <div class="meeting-field"><label for="holidayDate">Date</label><input type="date" id="holidayDate" min="${isoDate(addDays(today, 1))}" value="${holidayView.day}" required></div>
           <div class="meeting-field"><label for="holidayName">Name</label><input type="text" id="holidayName" maxlength="80" placeholder="For example, Republic Day" required></div>
           <div class="meeting-field"><label for="holidayCentre">Centre</label><select id="holidayCentre"><option value="">All centres</option>${data.locations.map((item) => `<option value="${item.id}">${escapeHtml(item.name)}</option>`).join("")}</select></div>
@@ -1930,7 +1941,7 @@ function renderHolidaysView(data) {
         const count = result.sessions;
         const proceed = await confirmAffectedBookings({
           details: { title: `Cancel ${count} scheduled session${count === 1 ? "" : "s"}?`, cancelLabel: "Go back", confirmLabel: "Cancel all and save holiday" },
-          message: `${done[1]} · ${body.name}\nPending offers and reminders will stop. The weekly timetable stays the same. Removing this holiday later will not restore these sessions.\nPlease notify families directly. No holiday message will be sent.`,
+          message: `${done[1]} · ${body.name}\nPending offers and reminders will stop. The weekly timetable stays the same. Removing this holiday later will not restore these sessions.\nWith WhatsApp enabled, cancellation notices go out at 11 AM the day before, or shortly after saving if later. If paused, notify families directly.`,
         });
         if (!proceed || !form.isConnected) return;
         result = await api(path, { method: "POST", body: JSON.stringify({ ...body, confirmCancellation: result.key }) });

@@ -327,7 +327,7 @@ def dispatch_shared_api(request, instance, *, prefix: str = "/test") -> bool:
     status_change = request.command == "POST" and (
         re.fullmatch(r"/api/(patients|therapists)/\d+/status", path)
         or re.fullmatch(r"/api/appointments/\d+/staff-cancel", path)
-        or path in ("/api/holidays", "/api/schedule/move/apply", "/api/schedule/history/apply"))
+        or path in ("/api/holidays", "/api/holidays/remove", "/api/schedule/move/apply", "/api/schedule/history/apply"))
     # Match the worker's lock order so a send is settled before deciding how to handle its offer.
     with (instance.flow.sender_lock if status_change else nullcontext()), instance.flow.lock:
         if not hasattr(instance, "previews"):

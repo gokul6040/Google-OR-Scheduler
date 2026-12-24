@@ -1796,17 +1796,9 @@ def patient_preferences_payload(patient_id: int) -> dict[str, Any]:
 
 def therapists_payload(start: date) -> dict[str, Any]:
     """Return therapist directory rows and selected-week workload."""
-    end = start + timedelta(days=5)
+    from services.clinical_workload import weekly_workload
+
     with SessionLocal() as session:
-        counts = dict(session.execute(
-            select(Appointment.therapist_id, func.count(Appointment.id))
-            .where(
-                Appointment.date >= start,
-                Appointment.date <= end,
-                Appointment.status.in_(ACTIVE_STATUSES),
-            )
-            .group_by(Appointment.therapist_id)
-        ).all())
         therapists = list(session.scalars(select(Therapist).order_by(Therapist.name)))
         from services.shift_service import calendar_shift_data, centre_shift_options
         shifts = calendar_shift_data(session, therapists)["therapistShifts"]
@@ -1815,6 +1807,7 @@ def therapists_payload(start: date) -> dict[str, Any]:
         from services.therapist_work_days import days_for, work_days_map
         school_going = school_going_ids(session)
         work_days = work_days_map(session)
+        workload = weekly_workload(session, start, therapists, shifts, work_days)
         rows = [{
             "id": item.id,
             "code": item.therapist_code,
@@ -1822,9 +1815,7 @@ def therapists_payload(start: date) -> dict[str, Any]:
             "department": item.department.name,
             "location": item.location.name,
             "locationId": item.location_id,
-            "appointments": counts.get(item.id, 0),
-            # One child per session: the sessions of their shift x 6 working days.
-            "capacity": len(shifts[item.id]["sessions"]) * SCHEDULING_WEEK_DAYS,
+            **workload[item.id],
             "active": item.active,
             "shiftId": shifts[item.id]["shiftId"],
             "shiftName": shifts[item.id]["shiftName"],
@@ -2729,7 +2720,8 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
         with MEETING_WRITE_LOCK, SessionLocal() as session:
             try:
                 if remove:
-                    remove_holiday(session, body.get("id"), actor=actor)
+                    remove_holiday(session, body.get("id"), actor=actor,
+                                   flow=(WORKSPACE_CONTEXT.get() or {}).get("flow"))
                 else:
                     preview = add_holiday(session, body, actor=actor,
                                           flow=(WORKSPACE_CONTEXT.get() or {}).get("flow"))

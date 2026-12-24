@@ -4,6 +4,9 @@ This file contains only decisions that still need management confirmation. When 
 
 ## Scheduling decisions
 
+- If a holiday is removed after cancellations were announced, should staff continue contacting
+  families directly or should a separately approved reopening message be sent?
+
 22. **Thanal attendance/export statuses:** The destination offers Scheduled,
     Completed, Cancelled and Recreate. What should NO_SHOW and
     NEEDS_RESCHEDULING mean there? Until confirmed, hold these export rows for
