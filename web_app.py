@@ -25,7 +25,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, select
 
 from config import SCHEDULING_WEEK_DAYS, SOLVER_SEARCH_TIME_OPTIONS, SOLVER_SETTINGS
 from database.db import SessionLocal as ProductionSessionLocal
@@ -33,6 +33,7 @@ from database.db import init_admin_booking_tables, init_db
 from database.models import (
     Appointment,
     AppointmentStatus,
+    AuditLog,
     Department,
     ImportWarning,
     Location,
@@ -1539,6 +1540,21 @@ def next_planning_date() -> date:
     return datetime.now(ZoneInfo("Asia/Kolkata")).date() + timedelta(days=1)
 
 
+def _pending_rescheduling():
+    """Hide archived queue items only until the appointment changes again."""
+    archived = select(AuditLog.id).where(
+        AuditLog.entity == "appointment:" + cast(Appointment.id, String),
+        AuditLog.action == "rescheduling_archived",
+        AuditLog.timestamp >= Appointment.updated_at,
+        AuditLog.old_value == cast(Appointment.status, String),
+    ).exists()
+    return (
+        Appointment.status.in_((AppointmentStatus.NEEDS_RESCHEDULING, AppointmentStatus.CANCELLED_PATIENT))
+        & Appointment.id.notin_(reserved_source_ids())
+        & ~archived
+    )
+
+
 def overview_payload(today: date | None = None) -> dict[str, Any]:
     """Return the counts and operational health shown in the shell."""
     today = today or date.today()
@@ -1559,8 +1575,7 @@ def overview_payload(today: date | None = None) -> dict[str, Any]:
             Appointment.status.in_(ACTIVE_STATUSES),
         )) or 0
         attention_count = session.scalar(select(func.count(Appointment.id)).where(
-            Appointment.status.in_((AppointmentStatus.NEEDS_RESCHEDULING, AppointmentStatus.CANCELLED_PATIENT)),
-            Appointment.id.notin_(reserved_source_ids()),
+            _pending_rescheduling(),
         )) or 0
         # The isolated fixture has no import staging tables or import workflow.
         warning_count = 0 if WORKSPACE_CONTEXT.get() is not None else (
@@ -1888,8 +1903,7 @@ def operations_payload(today: date | None = None) -> dict[str, Any]:
                 reference_date + timedelta(days=SCHEDULING_WEEK_DAYS),
             )
             .where(
-                Appointment.status.in_((AppointmentStatus.NEEDS_RESCHEDULING, AppointmentStatus.CANCELLED_PATIENT)),
-                Appointment.id.notin_(reserved_source_ids()),
+                _pending_rescheduling(),
             )
         ))
     absences = [{

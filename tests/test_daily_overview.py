@@ -61,3 +61,33 @@ def test_daily_overview_closure_and_full_day_leave(flow, monkeypatch):
     closed = web_app.daily_overview_payload(str(centre), MONDAY)
     assert closed["holiday"] == "Pooja" and closed["working"] == 0
     assert not any(d["capacity"] for d in closed["departments"])
+
+
+def test_archiving_releases_preserves_history_and_new_requests(flow, monkeypatch):
+    from contextvars import ContextVar
+
+    from database.models import AuditLog
+
+    monkeypatch.setattr(web_app, "WORKSPACE_CONTEXT", ContextVar("workspace", default={"sessions": flow.sessions}))
+    child, doctor, therapy, centre = plans(flow)[0]
+    with flow.sessions.begin() as session:
+        req = session.scalar(select(TreatmentRequirement.id).where(TreatmentRequirement.patient_id == child))
+        for slot, status in enumerate((AppointmentStatus.NEEDS_RESCHEDULING, AppointmentStatus.CANCELLED_PATIENT,
+                                      AppointmentStatus.NEEDS_RESCHEDULING)):
+            visit = Appointment(patient_id=child, therapist_id=doctor, department_id=therapy,
+                                location_id=centre, treatment_requirement_id=req,
+                                date=MONDAY, slot_index=slot, status=status)
+            session.add(visit)
+            session.flush()
+            if slot < 2:
+                session.add(AuditLog(entity=f"appointment:{visit.id}", action="rescheduling_archived",
+                                     old_value=status.value))
+    assert web_app.overview_payload(MONDAY)["needsAttention"] == 1
+    assert [r["slot"] for r in web_app.operations_payload(MONDAY)["needsRescheduling"]] == [2]
+    with flow.sessions.begin() as session:
+        records = list(session.scalars(select(Appointment).order_by(Appointment.slot_index)))
+        assert [r.status.value for r in records] == ["NEEDS_RESCHEDULING", "CANCELLED_PATIENT",
+                                                     "NEEDS_RESCHEDULING"]
+        records[0].updated_at += timedelta(days=1)
+    assert web_app.overview_payload(MONDAY)["needsAttention"] == 2
+    assert len(web_app.operations_payload(MONDAY)["needsRescheduling"]) == 2
