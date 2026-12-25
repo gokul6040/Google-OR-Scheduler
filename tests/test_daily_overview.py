@@ -1,0 +1,63 @@
+"""Daily overview uses only the selected centre's saved calendar and effective capacity."""
+
+from datetime import timedelta
+
+from sqlalchemy import select
+
+import web_app
+from database.models import (
+    Appointment, AppointmentStatus, CentreMeeting, Location, TherapistAbsence, TreatmentRequirement,
+)
+from tests.test_fixed_copy import MONDAY, flow, holiday, plans
+
+
+def test_daily_overview_scopes_sessions_recovery_and_capacity(flow, monkeypatch):
+    monkeypatch.setattr(web_app, "SessionLocal", flow.sessions)
+    child, doctor, therapy, centre = plans(flow)[0]
+    with flow.sessions.begin() as session:
+        other = Location(name="Another centre", capacity=8)
+        session.add(other)
+        session.flush()
+        req = session.scalar(select(TreatmentRequirement.id).where(TreatmentRequirement.patient_id == child))
+
+        def appointment(slot, status, location=centre, day=MONDAY):
+            session.add(Appointment(patient_id=child, therapist_id=doctor, department_id=therapy,
+                                    location_id=location, treatment_requirement_id=req,
+                                    date=day, slot_index=slot, status=status))
+
+        appointment(0, AppointmentStatus.CANCELLED_PATIENT)
+        appointment(0, AppointmentStatus.CANCELLED_OTHER)
+        appointment(0, AppointmentStatus.CONFIRMED)
+        appointment(1, AppointmentStatus.CANCELLED_PATIENT)
+        appointment(1, AppointmentStatus.CONFIRMED, other.id)
+        appointment(1, AppointmentStatus.CONFIRMED, day=MONDAY + timedelta(days=1))
+        appointment(2, AppointmentStatus.PENDING_CONFIRMATION)
+        appointment(3, AppointmentStatus.NEEDS_RESCHEDULING)
+        session.add(TherapistAbsence(therapist_id=doctor, date=MONDAY, full_day=False, start_slot=4, end_slot=4))
+    CentreMeeting.__table__.create(flow.engine, checkfirst=True)
+    with flow.sessions.begin() as session:
+        session.add(CentreMeeting(location_id=centre, weekday=0, slot_index=5))
+
+    result = web_app.daily_overview_payload(str(centre), MONDAY)
+    assert [a["slot"] for a in result["appointments"]] == [0, 2]
+    assert result["cancelledSlots"] == 2 and result["refilledSlots"] == 1
+    assert sum(d["used"] for d in result["departments"]) == 2
+    row = next(c for c in result["clinicians"] if c["id"] == doctor)
+    assert row["capacity"] == 7 and len(row["free"]) == 5
+    second = web_app.daily_overview_payload(str(other.id), MONDAY)
+    assert len(second["appointments"]) == 1 and second["cancelledSlots"] == 0
+    assert second["working"] == 0
+
+
+def test_daily_overview_closure_and_full_day_leave(flow, monkeypatch):
+    monkeypatch.setattr(web_app, "SessionLocal", flow.sessions)
+    _, doctor, _, centre = plans(flow)[0]
+    before = web_app.daily_overview_payload(str(centre), MONDAY)
+    with flow.sessions.begin() as session:
+        session.add(TherapistAbsence(therapist_id=doctor, date=MONDAY, full_day=True))
+    result = web_app.daily_overview_payload(str(centre), MONDAY)
+    assert result["working"] == before["working"] - 1
+    holiday(flow, centre)
+    closed = web_app.daily_overview_payload(str(centre), MONDAY)
+    assert closed["holiday"] == "Pooja" and closed["working"] == 0
+    assert not any(d["capacity"] for d in closed["departments"])

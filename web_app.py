@@ -1595,6 +1595,42 @@ def calendar_department_names(session: Any) -> dict[int, str]:
         return {}
 
 
+def daily_overview_payload(location: str = "", today: date | None = None) -> dict[str, Any]:
+    """Today's saved sessions and shift capacity for exactly one active centre."""
+    from services.clinical_workload import daily_capacity
+    from services.holidays import closed_centres
+
+    today = today or datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    with SessionLocal() as session:
+        centres = [{"id": row.id, "name": row.name} for row in session.scalars(
+            select(Location).where(Location.active.is_(True)).order_by(Location.name, Location.id)
+        )]
+        result = {"today": today.isoformat(), "centres": centres}
+        if not centres:
+            return result
+        centre = next((c for c in centres if str(c["id"]) == location), None) if location else centres[0]
+        if not centre:
+            raise ApiError(400, "Choose an active centre.")
+        centre_id = centre["id"]
+        holiday = closed_centres(session, today).get(centre_id)
+        rows = session.execute(appointment_query(today, today).where(Appointment.location_id == centre_id))
+        sessions, released, occupied = [], set(), set()
+        for row in rows:
+            visit = row[0]
+            key = (visit.therapist_id, visit.slot_index)
+            if visit.status in (AppointmentStatus.CANCELLED_PATIENT, AppointmentStatus.CANCELLED_OTHER):
+                released.add(key)
+            elif visit.status in ACTIVE_STATUSES or visit.status == AppointmentStatus.NO_SHOW:
+                sessions.append(serialize_appointment(row))
+                occupied.add(key)
+        sessions.sort(key=lambda item: slot_def(item["slot"]).start_time)
+        return {
+            **result, "centre": centre, "holiday": holiday, "appointments": sessions,
+            "cancelledSlots": len(released), "refilledSlots": len(released & occupied),
+            **daily_capacity(session, today, centre_id, occupied, bool(holiday)),
+        }
+
+
 def schedule_payload(start: date, days: int) -> dict[str, Any]:
     """Return appointments and filter data for a date range."""
     end = start + timedelta(days=days - 1)
@@ -2267,6 +2303,9 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
                 return
             if parsed.path == "/api/zoho/status":
                 self.send_json(zoho_creator_status())
+                return
+            if parsed.path == "/api/daily-overview":
+                self.send_json(daily_overview_payload(parse_qs(parsed.query).get("centre", [""])[0]))
                 return
             if parsed.path == "/api/overview":
                 self.send_json(overview_payload())

@@ -158,13 +158,55 @@ def test_no_releases_the_visit_and_staff_choose_the_replacement(flow):
     assert (d_progress["completed"], d_progress["booked"], d_progress["remaining"]) == (1, 0, 1)
 
 
+def test_delivery_review_survives_history_limit_without_hiding_another_offer(flow):
+    tokens = publish(flow)
+    token = tokens["TEST-A"]
+    with flow.sessions.begin() as session:
+        for candidate in (token, tokens["TEST-B"]):
+            key = hashlib.sha256(f"offer:{candidate}".encode()).hexdigest()
+            job = session.scalar(select(FlowJob).where(FlowJob.event_key == key))
+            job.delivery = "failed"
+            flow._delivery_failure(session, job, {})
+    state = flow.state(MONDAY)
+    alert = next(i for i in state["inbox"] if i["offer_token"] == token)
+    assert not any(o.get("delivery_reviewed") for o in state["offers"])
+    flow.resolve(alert["id"])
+    with flow.sessions.begin() as session:
+        session.add_all(FlowInbox(event_key=f"later-{i}", reason="Handled", text="", resolved=1)
+                        for i in range(105))
+    state = flow.state(MONDAY)
+    assert all(i["id"] != alert["id"] for i in state["inbox"])
+    assert [o["token"] for o in state["offers"] if o.get("delivery_reviewed")] == [token]
+    assert next(o for o in state["offers"] if o["token"] == token)["delivery"] == "failed"
+
+
+def test_missing_contact_links_old_and_new_warnings_to_child_and_visit_date(flow):
+    with flow.sessions.begin() as session:
+        child = session.scalar(select(Patient.id).where(Patient.patient_code == "TEST-A"))
+        for offset, code in enumerate((None, "TEST-A")):
+            day = MONDAY + timedelta(days=offset)
+            flow._job_warning(session, f"missing-contact:{day}:{child}",
+                              "Visit offer needs a corrected contact", "Correct contact", code)
+    rows = flow.state(MONDAY)["inbox"]
+    assert len(rows) == 2
+    assert {i["patient"] for i in rows} == {"TEST-A"}
+    assert {i["visit_date"] for i in rows} == {"2026-10-19", "2026-10-20"}
+    assert not any(i["offer_token"] for i in rows)
+
+
 def test_help_and_reschedule_create_inbox_without_changing_booking(flow):
     tokens = publish(flow)
     before = flow.state(MONDAY)["appointments"]
     reply(flow, tokens["TEST-A"], "HELP")
     reply(flow, tokens["TEST-A"], "RESCHEDULE")
     assert flow.state(MONDAY)["appointments"] == before
-    assert len(flow.state(MONDAY)["inbox"]) == 2
+    requests = flow.state(MONDAY)["inbox"]
+    assert len(requests) == 2
+    assert all(row["offer_token"] == tokens["TEST-A"] for row in requests)
+    assert all(row["created_at"] and not row["retry_on_resolve"] for row in requests)
+    tomorrow = flow.state(MONDAY + timedelta(days=1))["inbox"]
+    assert len(tomorrow) == 2
+    assert all(row["offer_token"] is None for row in tomorrow)
     flow.resolve(flow.state(MONDAY)["inbox"][0]["id"])
     assert flow.state(MONDAY)["inbox"][0]["resolved"]
 
@@ -498,6 +540,11 @@ def test_start_opens_window_then_session_offers_send_without_template(live_flow)
     assert live_flow.publish(target) == 3
     live_flow.drain()
     assert len(live_flow.test_calls) == 3
+    copies = {o["token"]: o for o in live_flow.state(target)["offers"]}
+    for _, payload in live_flow.test_calls:
+        offer = copies[payload["token"]]
+        assert offer["accepted_at"] and offer["accepted_format"] == "session"
+        assert offer["accepted_body"] == format_offer_message(payload["fields"])
     assert all(kind == "OFFER" and body["session_expires_at"] > time.time()
                for kind, body in live_flow.test_calls)
 

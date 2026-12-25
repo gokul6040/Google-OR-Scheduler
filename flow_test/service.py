@@ -851,7 +851,8 @@ class FlowTest(Reliability):
                     raise ValueError(f"Add a verified parent phone number for {code} before publishing this visit")
                 self._job_warning(session, f"missing-contact:{target}:{patient_id}",
                                   "Visit offer needs a corrected contact",
-                                  f"Patient {code}: correct the source contact before publishing this visit. Other offers can proceed.")
+                                  f"Patient {code}: correct the source contact before publishing this visit. Other offers can proceed.",
+                                  code)
                 del groups[key]
         saved_problem = load_daily_scheduling_problem(session, target)
         for component in location_partitions(saved_problem) or [saved_problem]:
@@ -1504,6 +1505,19 @@ class FlowTest(Reliability):
             job.message_id = provider_id
             job.status = "SENT" if self.live else "SIMULATED"
             job.accepted_at = datetime.utcnow()
+            # Preserve the initial offer as rendered at acceptance, independent of later edits.
+            if kind == "OFFER" and self.live and not payload.get("reminder"):
+                session_message = payload.get("session_override") or self.message_mode == "session"
+                try:
+                    body = (format_offer_message(payload["fields"]) if session_message
+                            else message_preview(payload))
+                except (KeyError, TypeError, AttributeError):
+                    body = None
+                if body:
+                    stored = json.loads(job.payload)
+                    stored["accepted_body"] = body
+                    stored["accepted_format"] = "session" if session_message else "template"
+                    job.payload = json.dumps(stored, ensure_ascii=False)
             job.error, job.error_code, job.locked_by, job.locked_until = None, None, None, None
             self._pace_recipient(session, payload)
             if kind == "OFFER" and not payload.get("reminder"):
@@ -1949,6 +1963,79 @@ class FlowTest(Reliability):
         return [o for o in rows if o.visit_date == target
                 or (o.visit_date is None and any(a[1] == day for a in json.loads(o.snapshot)))]
 
+    def _inbox_rows(self, session, offer_keys, by_message) -> list[dict]:
+        """Link requests to the selected day only when their visit can be verified."""
+        recent = (select(FlowInbox.id).where(FlowInbox.resolved != 0)
+                  .order_by(FlowInbox.id.desc()).limit(100))
+        items = list(session.scalars(select(FlowInbox).where(or_(
+            FlowInbox.resolved == 0, FlowInbox.id.in_(recent),
+        )).order_by(FlowInbox.id.desc())))
+        # The resolved list is capped at 100. Older reviews must still suppress
+        # synthetic delivery alerts for the same job, never a subsequent offer.
+        warnings = {}
+        for key, offer in offer_keys.items():
+            if offer.get("delivery") == "failed":
+                warnings[f"delivery:{key}"] = offer
+            elif offer.get("send_status") == "UNKNOWN":
+                warnings[f"unknown:{key}"] = offer
+            elif offer.get("send_status") in {"NEEDS_ATTENTION", "BLOCKED", "FAILED"}:
+                for reason in ("WhatsApp needs attention", "WhatsApp configuration needs fixing",
+                               "WhatsApp allowance reached"):
+                    warnings[f"attention:{key}:{reason}"] = offer
+                warnings[f"failed:{key}"] = offer
+        if warnings:
+            for key in session.scalars(select(FlowInbox.event_key).where(
+                FlowInbox.event_key.in_(warnings), FlowInbox.resolved != 0,
+            )):
+                warnings[key]["delivery_reviewed"] = True
+
+        # Older missing-contact warnings stored the visit date and child ID only in the key.
+        contacts = {}
+        for item in items:
+            match = re.fullmatch(r"missing-contact:(\d{4}-\d{2}-\d{2}):(\d+)", item.event_key)
+            if match:
+                contacts[item.id] = (match[1], int(match[2]))
+        patients = dict(session.execute(select(Patient.id, Patient.patient_code).where(
+            Patient.id.in_({pid for _, pid in contacts.values()})
+        )).all()) if contacts else {}
+        by_token = {o["token"]: o for o in offer_keys.values()}
+        keys = {item.event_key.split(":")[1] if ":" in item.event_key else item.event_key
+                for item in items}
+        jobs = {job.event_key: job for job in session.execute(
+            select(FlowJob.event_key, FlowJob.kind, FlowJob.status, FlowJob.payload)
+            .where(FlowJob.event_key.in_(keys))
+        )} if keys else {}
+        rows = []
+        for item in items:
+            prefix, _, rest = item.event_key.partition(":")
+            key = rest.split(":")[0] if rest else item.event_key
+            job = jobs.get(key)
+            offer = offer_keys.get(key)
+            if prefix in {"inactive", "expiry"}:
+                offer = by_token.get(key)
+            elif job and job.kind == "INBOUND" and item.patient_code:
+                message = json.loads(job.payload)
+                button = (message.get("button", {}).get("payload") or
+                          message.get("interactive", {}).get("button_reply", {}).get("id"))
+                match = re.fullmatch(re.escape(self.button_prefix) + r":([a-f0-9]{20}):[A-Z]+", str(button))
+                if not match:
+                    match = re.fullmatch(r"[A-Z]+\s+([a-f0-9]{20})",
+                                         str(message.get("text", {}).get("body", "")).strip(), re.I)
+                context = message.get("context", {}).get("id")
+                offer = by_token.get(match[1].lower()) if match else by_message.get(context)
+            retry = bool(job and ((prefix == "failed" and job.status == "FAILED") or
+                         (prefix == "attention" and job.status == "NEEDS_ATTENTION"
+                          and item.reason == "WhatsApp allowance reached")))
+            visit_date, patient_id = contacts.get(item.id, (None, None))
+            rows.append({
+                "id": item.id, "patient": item.patient_code or patients.get(patient_id),
+                "visit_date": visit_date, "reason": item.reason,
+                "text": item.text, "resolved": bool(item.resolved),
+                "created_at": f"{item.created_at.isoformat()}Z", "retry_on_resolve": retry,
+                "offer_token": offer["token"] if offer and offer["patient"] == item.patient_code else None,
+            })
+        return rows
+
     def state(self, target: date) -> dict:
         """Return the admin's state with masked contacts.
 
@@ -1997,14 +2084,21 @@ class FlowTest(Reliability):
                 hashlib.sha256(f"offer:{offer['token']}".encode()).hexdigest(): offer
                 for offer in offers
             }
+            by_message = {}
             for job in session.scalars(select(FlowJob).where(FlowJob.event_key.in_(offer_keys))):
                 offer = offer_keys[job.event_key]
+                if job.message_id:
+                    by_message[job.message_id] = offer
                 payload = json.loads(job.payload)
                 fields = payload.get("fields", {})
                 offer.update({
                     "send_status": job.status, "delivery": job.delivery,
                     "send_error": job.error,
-                    "message_preview": message_preview(payload) or (format_offer_message(fields) if fields else ""),
+                    "accepted_body": payload.get("accepted_body"),
+                    "accepted_format": payload.get("accepted_format"),
+                    "accepted_at": f"{job.accepted_at.isoformat()}Z" if job.accepted_at else None,
+                    "message_preview": payload.get("accepted_body") or message_preview(payload)
+                                       or (format_offer_message(fields) if fields else ""),
                 })
             by_entity = {f"offer:{offer['token']}": offer for offer in offers}
             for audit in session.scalars(select(AuditLog).where(
@@ -2066,13 +2160,7 @@ class FlowTest(Reliability):
                 "unsubscribed": [{"phone": f"••••{number[-4:]}", "patients": entry.get("patients", []),
                                   "since": entry.get("since")}
                                  for number, entry in sorted(self.unsubscribed_numbers(session).items())],
-                "inbox": [{"id": i.id, "patient": i.patient_code, "reason": i.reason,
-                           "text": i.text, "resolved": bool(i.resolved)}
-                          for i in session.scalars(select(FlowInbox).where(or_(
-                              FlowInbox.resolved == 0,
-                              FlowInbox.id.in_(select(FlowInbox.id).where(FlowInbox.resolved != 0)
-                                  .order_by(FlowInbox.id.desc()).limit(100)),
-                          )).order_by(FlowInbox.id.desc()))],
+                "inbox": self._inbox_rows(session, offer_keys, by_message),
                 "audit": [{"action": a.action, "entity": a.entity,
                            "time": f"{a.timestamp.isoformat()}Z"}
                           for a in session.scalars(select(AuditLog).order_by(AuditLog.id.desc()).limit(40))],

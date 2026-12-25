@@ -12,7 +12,7 @@ from database.models import (
     Appointment, FixedScheduleEntry, Patient, PatientAbsence, Therapist, TherapistAbsence,
 )
 from database.repository import ACTIVE_SCHEDULE_STATUSES, absence_sessions
-from scheduling.slot_config import slots_overlap
+from scheduling.slot_config import slot_label, slots_overlap
 from scheduling.types import meeting_blocks_slot
 from services.fixed_copy import COPIED_KEY, activation_date, fixed_centres
 from services.fixed_schedule import table_present, today_ist
@@ -32,6 +32,54 @@ def _leave(session, model, person, start, end):
         else:
             partial[key].update(absence_sessions(row.start_slot, row.end_slot))
     return full, partial
+
+
+def daily_capacity(session: Session, day: date, centre_id: int, occupied: set, closed: bool) -> dict:
+    """Measure booked shift slots by clinician department, excluding unavailable time."""
+    from database.models import AppointmentStatus
+    from services.shift_service import calendar_shift_data
+    from services.therapist_work_days import work_days_map
+
+    doctors = list(session.scalars(select(Therapist).where(
+        Therapist.location_id == centre_id, Therapist.active.is_(True)
+    )))
+    shifts = calendar_shift_data(session, doctors)["therapistShifts"]
+    work_days = work_days_map(session)
+    meetings = load_meeting_slots(session)
+    away, partial = _leave(session, TherapistAbsence, "therapist_id", day, day)
+    elsewhere = defaultdict(set)
+    for did, slot in session.execute(select(Appointment.therapist_id, Appointment.slot_index).where(
+        Appointment.date == day, Appointment.location_id != centre_id,
+        Appointment.status.in_((*ACTIVE_SCHEDULE_STATUSES, AppointmentStatus.NO_SHOW)),
+        Appointment.therapist_id.in_([d.id for d in doctors]),
+    )):
+        elsewhere[did].add(slot)
+
+    departments = {}
+    clinicians = []
+    booked = defaultdict(set)
+    for did, slot in occupied:
+        booked[did].add(slot)
+    for doctor in doctors:
+        did = doctor.id
+        group = departments.setdefault(doctor.department_id, {
+            "id": doctor.department_id, "name": doctor.department.name, "capacity": 0, "used": 0,
+        })
+        if closed or day.weekday() not in days_for(work_days, did) or (day, did) in away:
+            continue
+        slots = [slot for slot in shifts[did]["sessions"]
+                 if slot not in partial.get((day, did), ())
+                 and not meeting_blocks_slot(meetings, centre_id, day.weekday(), slot)
+                 and not any(slots_overlap(slot, other) for other in elsewhere[did])]
+        if not slots:
+            continue
+        free = [slot_label(slot) for slot in slots if not any(slots_overlap(slot, other) for other in booked[did])]
+        clinicians.append({"id": did, "name": doctor.name, "department": group["name"],
+                           "capacity": len(slots), "free": free})
+        group["capacity"] += len(slots)
+        group["used"] += len(slots) - len(free)
+    return {"working": len(clinicians), "clinicians": sorted(clinicians, key=lambda d: d["name"]),
+            "departments": sorted(departments.values(), key=lambda d: d["name"])}
 
 
 def weekly_workload(session: Session, start: date, therapists: list[Therapist],

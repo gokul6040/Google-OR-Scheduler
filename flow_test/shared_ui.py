@@ -13,7 +13,7 @@ from config import SolverSettings
 
 GET_ROUTES = (
     r"/api/schedules/jobs/\d+",
-    r"/api/(overview|schedule|patients|therapists|operations|health|shifts|meetings|holidays|fixed-schedule|therapy-names)",
+    r"/api/(overview|daily-overview|schedule|patients|therapists|operations|health|shifts|meetings|holidays|fixed-schedule|therapy-names)",
     r"/api/schedule/history",
     r"/api/zoho/(status|draft)",
     r"/api/patients/\d+/preferences",

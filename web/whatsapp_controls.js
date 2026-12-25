@@ -9,13 +9,27 @@ window.therapyWhatsapp = (() => {
   const readiness = (data, patient) => data.messaging_paused ? 'Messaging is OFF — offers remain queued' : preview(data) && data.test_data ? 'Preview — no messages sent' : data.workspace === 'main' && !data.recipients[patient] ? 'Import a verified parent number before publishing' : preview(data) ? 'Preview — no messages sent' : !data.recipients[patient] ? 'Recipient not configured' : data.message_mode === 'session' && !data.windows[patient]?.open ? `${data.recipients[patient]} · offer will wait for a parent message` : `${data.recipients[patient]} · ready to receive`;
   const ready = (data, patient) => (preview(data) && (data.test_data || data.workspace !== 'main')) || Boolean(data.recipients[patient]);
 
+  function messageBody(offer, data, scope) {
+    const sent = offer.send_status === 'SENT' && !preview(data);
+    const saved = sent && offer.accepted_body;
+    const title = saved ? (offer.accepted_format === 'template' ? 'Sent template · rendered copy' : 'Sent message')
+      : sent ? 'Message preview · original text not saved' : preview(data) ? 'Message preview · not sent' : 'Message preview';
+    const time = sent && offer.accepted_at ? `<small>Accepted ${esc(stamp(offer.accepted_at))} IST</small>` : '';
+    const text = saved || offer.message_preview;
+    const formatted = esc(text).replace(/\*([^*\n]+)\*/g, '<b>$1</b>');
+    const body = text ? `<pre dir="auto">${formatted}</pre>` : '<p>Message text unavailable.</p>';
+    return scope === 'reply'
+      ? `<section class="wi-message"><strong>${title}</strong>${time}${body}</section>`
+      : `<details><summary>${title}</summary>${time}${body}</details>`;
+  }
+
   function offerCard(offer, data, scope) {
     const fieldId = `wa-reply-${scope}-${offer.token}`;
     const reply = {YES:'Yes — visit confirmed', NO:offer.state === 'DECLINED' ? 'Unavailable for the whole day' : 'Cannot attend received — booking still reserved; staff review', VISIT:'Cannot attend this visit', DAY:'Unavailable that day', HELP:'Help requested — see inbox', RESCHEDULE:'Reschedule requested — see inbox'}[offer.last_reply] || (offer.assumed_accepted ? 'Assumed accepted at staff cutoff — no parent reply' : ({UNKNOWN:'Delivery unknown — staff review',UNSUBSCRIBED:'Parent unsubscribed — not sent; contact another way',NEEDS_ATTENTION:'Needs staff follow-up',BLOCKED:'Sending paused — configuration review',RETRY_WAIT:'Temporary rejection — retry scheduled'}[offer.send_status] || (['QUEUED','WAITING_FOR_CONTACT','WAITING_FOR_SYNC','WAITING_FOR_ENABLE','PROCESSING'].includes(offer.send_status) ? 'Offer not sent yet' : 'Awaiting parent reply')));
     const deadline = offer.expires_at ? `Reply deadline: ${new Date(offer.expires_at).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})} IST` : offer.state === 'PENDING' ? 'The reply window starts when this offer is sent.' : '';
     const simulate = preview(data) && (data.allow_simulation || data.workspace !== 'main') && ['PENDING','CONFIRMED'].includes(offer.state)
       ? `<div class="wa-preview-reply"><div class="wa-reply-field"><label for="${esc(fieldId)}">Preview reply for ${esc(offer.patient)}</label><select id="${esc(fieldId)}" data-wa-reply="${esc(offer.token)}">${[['YES','Yes'],['NO','Cannot attend — whole day'],['HELP','Help'],['DAY','Unavailable that day'],['RESCHEDULE','Request reschedule']].map(([value,title]) => `<option value="${value}">${title}</option>`).join('')}</select></div>${action('Simulate reply','simulate',`data-token="${esc(offer.token)}"`)}</div>` : '';
-    return `<article class="wa-offer"><div class="wa-offer-heading"><strong>${esc(offer.patient)}</strong><span class="soft-pill">${esc(label(offer.state))}</span></div><dl class="wa-status-grid"><div><dt>Sending</dt><dd>${esc(label(offer.send_status))}</dd></div><div><dt>Delivery receipt</dt><dd>${esc(preview(data) ? 'Preview only' : label(offer.delivery))}</dd></div><div><dt>Parent reply</dt><dd>${esc(reply)}</dd></div></dl>${offer.send_error ? `<p class="${offer.send_status === 'WAITING_FOR_CONTACT' ? 'fine-print' : 'wa-error'}">${esc(offer.send_error)}</p>` : ''}${deadline ? `<p class="fine-print">${esc(deadline)}</p>` : ''}<small class="wa-reference">Reference: ${esc(offer.token)}</small>${offer.message_preview ? `<details><summary>View offered message</summary><pre>${esc(offer.message_preview)}</pre></details>` : ''}${simulate}</article>`;
+    return `<article class="wa-offer">${messageBody(offer,data,scope)}<div class="wa-offer-heading"><strong>${esc(offer.patient)}</strong><span class="soft-pill">${esc(label(offer.state))}</span></div><dl class="wa-status-grid"><div><dt>Sending</dt><dd>${esc(label(offer.send_status))}</dd></div><div><dt>Delivery receipt</dt><dd>${esc(preview(data) ? 'Preview only' : label(offer.delivery))}</dd></div><div><dt>Parent reply</dt><dd>${esc(reply)}</dd></div></dl>${offer.send_error ? `<p class="${offer.send_status === 'WAITING_FOR_CONTACT' ? 'fine-print' : 'wa-error'}">${esc(offer.send_error)}</p>` : ''}${deadline ? `<p class="fine-print">${esc(deadline)}</p>` : ''}<small class="wa-reference">Reference: ${esc(offer.token)}</small>${simulate}</article>`;
   }
 
   function appointmentActions(item, data) {
@@ -45,8 +59,9 @@ window.therapyWhatsapp = (() => {
     async function refresh(force = false) {
       if (!valid()) return;
       try {
-        const next = await options.api(`/api/state?date=${encodeURIComponent(getDate())}`);
-        if (!valid()) return;
+        const requested = getDate();
+        const next = await options.api(`/api/state?date=${encodeURIComponent(requested)}`);
+        if (!valid() || requested !== getDate()) return;
         const previousAppointments = data && JSON.stringify(data.appointments);
         data = next;
         const serialized = JSON.stringify(next);
@@ -114,22 +129,23 @@ window.therapyWhatsapp = (() => {
     }, () => Boolean(root.closest('.drawer.open')), () => item.date, notice);
   }
 
-  let replyPage = 1;
-  let attentionPage = 1, attentionQuery = '', attentionType = 'all', replyQuery = '', replyType = 'all';
-  const REPLY_TYPES = [['all','All replies'],['help','Help'],['yes','Yes'],['no','No'],['waiting','Awaiting reply'],['other','Other']];
-  function operationsBody(data, patients = []) {
+  const shiftDay = (day, amount) => {
+    const date = new Date(day + 'T12:00:00Z');
+    date.setUTCDate(date.getUTCDate() + amount);
+    return date.toISOString().slice(0,10);
+  };
+  const todayIST = () => new Date(Date.now() + 330 * 60000).toISOString().slice(0,10);
+  const stamp = value => value ? new Date(value).toLocaleString('en-IN',
+    {timeZone:'Asia/Kolkata',day:'numeric',month:'short',hour:'numeric',minute:'2-digit'}) : '—';
+
+  function operationsBody(data, patients, view) {
     const names = new Map(patients.map(p => [p.code, p.name]));
-    const patient = code => `<strong>${esc(names.get(code) || code || 'Unmatched message')}</strong>${names.has(code) ? `<small>${esc(code)}</small>` : ''}`;
-    const matchesPatient = (code, query) => `${code || ''} ${names.get(code) || ''}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
-    const kind = item => /requested help/i.test(item.reason) ? 'help' : /whatsapp|deliver|unmatched message/i.test(item.reason) ? 'messages' : 'other';
-    const inbox = data.inbox.filter(item => !item.resolved && matchesPatient(item.patient, attentionQuery) && (attentionType === 'all' || kind(item) === attentionType));
-    const issues = data.offers.filter(o => matchesPatient(o.patient, attentionQuery) && ['all','messages'].includes(attentionType) && !['CLOSED','DECLINED'].includes(o.state) &&
-      (['FAILED','UNKNOWN','NEEDS_ATTENTION','BLOCKED','WAITING_FOR_CONTACT'].includes(o.send_status) || o.delivery === 'failed'));
-    const attention = inbox.map(item => `<article class="wa-followup-item"><div>${patient(item.patient)}<p>${esc(item.reason)}</p><details class="wa-detail" data-wa-detail="inbox-${item.id}"><summary>View details</summary><p>${esc(item.text)}</p></details></div>${action('Mark resolved','resolve',`data-id="${item.id}"`)}</article>`);
-    attention.push(...issues.map(o => `<article class="wa-followup-item"><div>${patient(o.patient)}<p>${esc(o.send_status === 'WAITING_FOR_CONTACT' ? 'Parent needs to message first' : o.send_status === 'UNKNOWN' ? 'Message delivery needs checking' : 'Message could not be delivered')}</p><details class="wa-detail" data-wa-detail="issue-${esc(o.token)}"><summary>View details</summary>${offerCard(o,data,'followup')}</details></div></article>`));
-    const unsubscribed = (data.unsubscribed || []).filter(u => !attentionQuery.trim() || (u.patients || []).some(code => matchesPatient(code, attentionQuery)));
-    if (unsubscribed.length && ['all','unsubscribed'].includes(attentionType)) attention.push(`<article class="wa-followup-item"><div><strong>${unsubscribed.length} unsubscribed ${unsubscribed.length === 1 ? 'family' : 'families'}</strong><p>Contact these families another way.</p><details class="wa-detail" data-wa-detail="unsubscribed"><summary>View details</summary>${table(['Family','Phone'],unsubscribed.map(u => [esc((u.patients || []).join(', ') || 'Not matched'),esc(u.phone)]))}</details></div></article>`);
-    if (data.sending_paused && !attentionQuery.trim() && ['all','messages'].includes(attentionType)) attention.unshift('<article class="wa-followup-item"><div><strong>WhatsApp sending needs a configuration fix</strong><p>Messages are paused. Check the connection before resuming in View details below.</p></div></article>');
+    const offers = new Map(data.offers.map(o => [o.token,o]));
+    const appointments = new Map(data.appointments.map(a => [a.id,a]));
+    const problem = o => !['CLOSED','DECLINED'].includes(o.state) &&
+      (['FAILED','UNKNOWN','NEEDS_ATTENTION','BLOCKED','WAITING_FOR_CONTACT'].includes(o.send_status) || o.delivery === 'failed');
+    const delivery = o => ({WAITING_FOR_CONTACT:'Parent must message first', UNKNOWN:'Delivery unknown',
+      NEEDS_ATTENTION:'Sending needs review', BLOCKED:'Sending blocked'}[o.send_status] || 'Delivery failed');
     const replyLabel = o => {
       if (o.last_reply === 'YES') return 'Yes';
       if (['NO','VISIT','DAY'].includes(o.last_reply)) return 'No';
@@ -144,39 +160,106 @@ window.therapyWhatsapp = (() => {
       if (o.send_status !== 'SENT' && !(preview(data) && o.send_status === 'SIMULATED')) return 'Not sent yet';
       return 'Awaiting reply';
     };
-    const replyKind = o => ({Yes:'yes', No:'no', Declined:'no', 'Help requested':'help', 'Awaiting reply':'waiting'}[replyLabel(o)] || 'other');
-    const found = [...data.offers].reverse().filter(o => matchesPatient(o.patient, replyQuery));
-    const replyCount = type => type === 'all' ? found.length : found.filter(o => replyKind(o) === type).length;
-    const offers = found.filter(o => replyType === 'all' || replyKind(o) === replyType);
-    const pageCount = Math.max(1, Math.ceil(offers.length / 10));
-    replyPage = Math.min(replyPage, pageCount);
-    const selected = offers.slice((replyPage - 1) * 10, replyPage * 10);
-    const replyRows = selected.map(o => {
-      const items = data.appointments.filter(a => o.appointment_ids.includes(a.id));
-      const times = [...new Set(items.map(a => a.time))].join(', ') || 'Time unavailable';
-      const therapies = [...new Set(items.map(a => a.therapy))].join(', ');
-      const text = replyLabel(o);
-      const tone = ['No','Declined'].includes(text) ? 'wa-reply-no' : text === 'Yes' ? 'wa-reply-yes' : text === 'Help requested' ? 'wa-reply-help' : '';
-      return [patient(o.patient),`${esc(times)}<small>${esc(therapies)}</small>`,`<span class="${tone}">${esc(text)}</span>`, `<details class="wa-reply-detail" data-wa-detail="reply-${esc(o.token)}"><summary>View details</summary>${offerCard(o,data,'reply')}</details>`];
-    });
-    const attentionPages = Math.max(1, Math.ceil(attention.length / 5));
-    attentionPage = Math.min(attentionPage, attentionPages);
-    const filterField = (key, title, value) => `<label>${title}<input type="search" data-wa-filter="${key}" placeholder="Search patient name or ID" value="${esc(value)}" maxlength="254" autocomplete="off"></label>`;
-    const pagination = (page, pages, key, count) => pages > 1 ? `<div class="wa-reply-pagination"><span>Page ${page} of ${pages} · ${count} items</span><button type="button" class="secondary-button compact-button" data-wa-${key}-page="${page-1}" ${page === 1 ? 'disabled' : ''}>Previous</button><button type="button" class="secondary-button compact-button" data-wa-${key}-page="${page+1}" ${page === pages ? 'disabled' : ''}>Next</button></div>` : '';
-    return `<section class="wa-followup-section" aria-labelledby="waAttentionTitle"><div class="wa-section-heading"><h3 id="waAttentionTitle">Needs attention</h3><span class="soft-pill">${attention.length}</span></div><p class="fine-print">Open requests across all dates, plus delivery issues for the selected day.</p>${data.messaging_paused || preview(data) ? '<p class="wa-followup-mode">WhatsApp is off. Saved offers remain queued.</p>' : ''}<div class="wa-followup-filters">${filterField('attentionQuery','Patient name or ID',attentionQuery)}<label>Request type<select data-wa-filter="attentionType">${[['all','All requests'],['help','Help requests'],['messages','Message issues'],['unsubscribed','Unsubscribed'],['other','Other requests']].map(([value,title]) => `<option value="${value}" ${attentionType === value ? 'selected' : ''}>${title}</option>`).join('')}</select></label></div>${attention.slice((attentionPage-1)*5,attentionPage*5).join('') || `<p class="wa-followup-empty">${attentionQuery.trim() || attentionType !== 'all' ? 'No items match these filters.' : 'Nothing needs your attention.'}</p>`}${pagination(attentionPage,attentionPages,'attention',attention.length)}</section>
-      <section class="wa-followup-section" aria-labelledby="waRepliesTitle"><div class="wa-section-heading"><h3 id="waRepliesTitle">Parent replies</h3><span class="soft-pill">${offers.length}</span></div><div class="wa-followup-filters">${filterField('replyQuery','Patient name or ID',replyQuery)}<label>Reply<select data-wa-filter="replyType">${REPLY_TYPES.map(([value,title]) => `<option value="${value}" ${replyType === value ? 'selected' : ''}>${title} (${replyCount(value)})</option>`).join('')}</select></label></div>${offers.length ? table(['Patient','Appointment time','Reply',''],replyRows,'wa-replies-table') : `<p class="wa-followup-empty">${replyQuery.trim() || replyType !== 'all' ? 'No replies match these filters.' : 'No parent replies or offers for this date.'}</p>`}${pagination(replyPage,pageCount,'reply',offers.length)}</section>
-      <details class="wa-detail wa-followup-details" data-wa-detail="history"><summary>View details</summary><h4>Message history</h4>${table(['Type','Status','Delivery / issue'],data.jobs.map(j => [esc(label(j.kind)),esc(label(j.status)),esc(j.error || j.delivery || 'Not reported')]))}<h4>Resolved requests</h4>${data.inbox.filter(i => i.resolved).map(i => `<p>${esc(i.patient || 'Unmatched message')} · ${esc(i.reason)}</p>`).join('') || '<p class="fine-print">No resolved requests.</p>'}${data.messaging_paused ? action('Process received replies','process-inbound') : ''}${data.sending_paused ? action('Resume after configuration fix','resume-sending') : ''}</details>`;
+
+    const queues = {action:[], visits:[], other:[], resolved:[]};
+    const flagged = new Set();
+    for (const item of data.inbox) {
+      const offer = offers.get(item.offer_token);
+      const status = /requested help/i.test(item.reason) ? 'Help requested'
+        : /requested reschedule/i.test(item.reason) ? 'Change requested'
+        : /whatsapp/i.test(item.reason) && offer && problem(offer) ? delivery(offer) : item.reason;
+      const key = item.resolved ? 'resolved' : (offer || item.visit_date === operationsDate) ? 'action' : 'other';
+      queues[key].push({id:'i'+item.id, code:item.patient, item, offer, status, at:item.created_at});
+      if (key === 'action' && /whatsapp|delivery/i.test(item.reason)) flagged.add(offer.token);
+    }
+    for (const offer of [...data.offers].reverse()) {
+      const row = {id:'o'+offer.token, code:offer.patient, offer, at:offer.replied_at, status:replyLabel(offer)};
+      queues.visits.push(row);
+      if (problem(offer) && !offer.delivery_reviewed && !flagged.has(offer.token)) queues.action.push({...row,status:delivery(offer)});
+    }
+    for (const [index, family] of (data.unsubscribed || []).entries()) {
+      queues.other.push({id:'u'+index, code:(family.patients || []).join(', '), family, status:'Unsubscribed', at:family.since});
+    }
+    const tabs = {action:'Needs action',visits:'Visits & replies',other:'Other dates & undated',resolved:'Resolved'};
+    const rows = queues[view.tab];
+    const statuses = [...new Set(rows.map(row => row.status))].sort();
+    if (!statuses.includes(view.status)) view.status = '';
+    const name = row => row.family ? (row.family.patients || []).map(code => names.get(code) || code).join(', ') || row.family.phone
+      : names.get(row.code) || row.code || 'Unmatched message';
+    const matches = rows.filter(row => (!view.status || row.status === view.status) &&
+      (name(row)+' '+(row.code || '')).toLowerCase().includes(view.query.trim().toLowerCase()));
+    const size = 12;
+    const pages = Math.max(1,Math.ceil(matches.length/size));
+    view.page = Math.min(pages,view.page);
+    const page = matches.slice((view.page-1)*size,view.page*size);
+    const current = page.find(row => row.id === view.selected) || page[0];
+    view.selected = current?.id;
+    const visits = row => row.item?.visit_date === operationsDate && row.code
+      ? data.appointments.filter(a => a.patient === row.code && a.date === operationsDate &&
+          ['PROPOSED','PENDING_CONFIRMATION','CONFIRMED'].includes(a.status))
+      : (row.offer?.appointment_ids || []).map(id => appointments.get(id)).filter(Boolean);
+    const list = page.map(row => {
+      const items = visits(row);
+      const tone = /failed|blocked|unknown|declined|^No$/i.test(row.status) ? 'bad' : row.status === 'Yes' ? 'good'
+        : row.status === 'Help requested' ? 'help' : row.status === 'Change requested' ? 'change' : '';
+      return `<button type="button" class="wi-row" data-pick="${esc(row.id)}" aria-pressed="${!view.closed && row === current}">
+        <span><strong>${esc(name(row))}</strong><small>${esc(row.code)}</small></span>
+        <span>${esc(items.map(a=>a.time).join(', ') || row.item?.visit_date || '—')}<small>${esc([...new Set(items.map(a=>a.therapy))].join(', '))}</small></span>
+        <span class="${tone}">${esc(row.status)}</span><span>${esc(stamp(row.at))}</span></button>`;
+    }).join('');
+    function details(row) {
+      const {item,offer,family,status} = row;
+      const step = view.tab === 'visits' ? '' : family ? 'Contact this family another way.'
+        : status === 'Help requested' ? 'Call the parent to find out what they need. Their booking stays unchanged.'
+        : status === 'Change requested' ? 'Agree on a new time with the parent before changing the booking.'
+        : offer && problem(offer) ? 'Check delivery and contact the parent another way if needed.' : '';
+      return `<aside class="wi-detail" aria-label="Follow-up details">
+        <div>Follow-up details<button type="button" data-close-detail aria-label="Close details">×</button></div>
+        <h3>${esc(name(row))}</h3>${esc(row.code)} ${esc(family?.phone)}
+        ${visits(row).map(a=>`<section><strong>${esc(a.date)} · ${esc(a.time)}</strong><br>${esc(a.therapy)} with ${esc(a.therapist)}<br>${esc(label(a.status))}</section>`).join('')}
+        ${step && !item?.resolved ? `<section><strong>Next step</strong><p>${esc(step)}</p></section>`:''}
+        ${item ? `<section><strong>${item.resolved?'Resolved · ':''}${esc(item.reason)}</strong><p>${esc(item.text)}</p>
+          ${item.resolved ? '' : action(item.retry_on_resolve?'Resolve & queue retry':'Mark resolved','resolve',`data-id="${item.id}"`)}</section>` : ''}
+        ${offer ? `<details class="wa-detail wi-message-details" data-wa-detail="offer-${esc(offer.token)}"><summary>Message & delivery details</summary>${offerCard(offer,data,'reply')}</details>`:''}
+      </aside>`;
+    }
+    const hint = {other:'Open requests outside this date, unmatched messages and unsubscribed families.',resolved:'Latest 100 resolved requests across all dates.'}[view.tab];
+    return `<div class="wi-tabs">${Object.entries(tabs).map(([key,title])=>`<button type="button" data-queue="${key}" aria-pressed="${key===view.tab}">${title} <span>${queues[key].length}</span></button>`).join('')}</div>
+      <div class="wi-tools">
+        <div><button type="button" data-day="-1" aria-label="Previous day">‹</button><input aria-label="Appointment date" type="date" class="wa-date" value="${esc(operationsDate)}"><button type="button" data-day="1" aria-label="Next day">›</button></div>
+        <div>${['Today','Tomorrow'].map((title,i)=>`<button type="button" data-jump="${i}" aria-pressed="${operationsDate===shiftDay(todayIST(),i)}">${title}</button>`).join('')}</div>
+        <input type="search" data-wa-filter="query" aria-label="Patient name or ID" placeholder="Patient name or ID" value="${esc(view.query)}">
+        <select data-wa-filter="status" aria-label="Status"><option value="">All statuses</option>${statuses.map(s=>`<option ${view.status===s?'selected':''}>${esc(s)}</option>`).join('')}</select>
+      </div>
+      ${hint?`<p class="fine-print">${hint}</p>`:''}
+      ${data.sending_paused?'<p class="wa-error">Sending paused. Check the connection in message history.</p>':''}
+      ${list ? `<div class="wi-grid ${view.explicit?'wi-open':''}"><div class="wi-list">
+        <div class="wi-row"><span>Patient</span><span>Appointment</span><span>Status</span><span>${view.tab==='visits'?'Replied':'Reported'} · IST</span></div>
+        ${list}<footer>${page.length} of ${matches.length} shown ${pages>1?`· Page ${view.page} of ${pages}
+          <button data-page="${view.page-1}" ${view.page===1?'disabled':''}>Previous</button>
+          <button data-page="${view.page+1}" ${view.page===pages?'disabled':''}>Next</button>`:''}</footer></div>
+        ${view.closed?'':details(current)}</div>` : `<p class="wi-empty">${rows.length?'No matches. Try another name or status.':({action:'No requests for this date. Check Other dates & undated for remaining follow-ups.',visits:'No WhatsApp offers for this date.',other:'No other follow-ups.',resolved:'No resolved requests.'})[view.tab]}</p>`}
+      <details class="wa-detail wa-followup-details" data-wa-detail="history"><summary>Message history</summary>${table(['Type','Status','Delivery / issue'],data.jobs.map(j => [esc(label(j.kind)),esc(label(j.status)),esc(j.error || j.delivery || 'Not reported')]))}${data.messaging_paused ? action('Process received replies','process-inbound') : ''}${data.sending_paused ? action('Resume after configuration fix','resume-sending') : ''}</details>`;
   }
 
   function mountOperations(options) {
     operationsController?.stop();
-    operationsDate = operationsDate || options.date;
+    operationsDate ||= shiftDay(todayIST(),1);
+    const view = {tab:'action', page:1, status:'', query:''};
     const panel = document.createElement('section');
-    panel.className = 'panel wa-panel';
-    panel.innerHTML = '<div class="panel-header"><div><h2 class="wa-title"><svg aria-hidden="true"><use href="#i-whatsapp"/></svg>WhatsApp replies & follow-ups</h2><p>Check parent replies and handle items that need attention.</p></div><div class="wa-school-switch" aria-live="polite"></div></div><div class="panel-body"><div class="wa-toolbar"><label>Appointment date<input type="date" class="wa-date"></label><button class="secondary-button compact-button" type="button" data-wa-refresh>Refresh</button></div><p class="wa-notice" role="status"></p><div class="wa-body">Loading replies…</div></div>';
+    panel.className = 'panel wa-panel wi-panel';
+    panel.innerHTML = `<div class="panel-header">
+      <h2>WhatsApp inbox</h2><span class="wi-mode"></span>
+      <button type="button" class="secondary-button compact-button" data-wa-refresh>Refresh</button>
+      <button type="button" class="secondary-button compact-button" aria-expanded="false" data-settings>Settings</button>
+      </div><div class="panel-body"><div class="wi-settings" hidden><div class="wa-school-switch"></div></div>
+      <p class="wa-notice" role="status"></p><div class="wa-body">Loading replies…</div></div>`;
     options.root.querySelector('#operations-panel-whatsapp').append(panel);
-    const date = panel.querySelector('.wa-date');
-    date.value = operationsDate;
+    const settings = panel.querySelector('.wi-settings');
+    panel.querySelector('[data-settings]').onclick = event => {
+      settings.hidden = !settings.hidden;
+      event.currentTarget.setAttribute('aria-expanded',String(!settings.hidden));
+    };
     const notice = (message,error=false) => { const el = panel.querySelector('.wa-notice'); el.textContent = message; el.classList.toggle('wa-error',error); };
     const school = panel.querySelector('.wa-school-switch');
     const paintSchool = data => {
@@ -200,33 +283,71 @@ window.therapyWhatsapp = (() => {
         await operationsController.refresh(true);
       } catch (error) { notice(error.message, true); button.disabled = false; }
     });
-    operationsController = controller(panel.querySelector('.wa-body'),options,data => { paintSchool(data); return operationsBody(data,options.patients); },() => options.root.classList.contains('active'),() => date.value,notice);
-    panel.querySelector('.wa-body').addEventListener('click', event => {
-      const button = event.target.closest('[data-wa-reply-page], [data-wa-attention-page]');
-      if (button && !button.disabled) {
-        if (button.hasAttribute('data-wa-attention-page')) attentionPage = Number(button.dataset.waAttentionPage);
-        else replyPage = Number(button.dataset.waReplyPage);
-        operationsController.redraw();
+    const body = panel.querySelector('.wa-body');
+    operationsController = controller(body,options,data => {
+      paintSchool(data);
+      panel.querySelector('.wi-mode').textContent = preview(data) ? 'Preview · Sending off'
+        : data.messaging_paused || data.sending_paused ? 'Sending paused' : '';
+      return operationsBody(data,options.patients,view);
+    },() => options.root.classList.contains('active'),() => operationsDate,notice);
+    const reset = () => Object.assign(view,{page:1,selected:null,explicit:false,closed:false});
+    function changeDate(day) {
+      if (!day || day === operationsDate) return operationsController.redraw();
+      operationsDate = day;
+      reset();
+      view.status = '';
+      notice('');
+      body.innerHTML = 'Loading replies…';
+      operationsController.refresh();
+    }
+    body.addEventListener('click', event => {
+      const disclosure = event.target.closest('.wi-message-details > summary');
+      if (disclosure) {
+        requestAnimationFrame(() => {
+          if (disclosure.parentElement?.open) disclosure.scrollIntoView({block:'start'});
+        });
+        return;
       }
-    });
-    const updateFilter = event => {
-      if (event.isComposing) return;
-      const field = event.target;
-      if (field.dataset.waFilter === 'attentionQuery') { attentionQuery = field.value; attentionPage = 1; }
-      else if (field.dataset.waFilter === 'attentionType') { attentionType = field.value; attentionPage = 1; }
-      else if (field.dataset.waFilter === 'replyQuery') { replyQuery = field.value; replyPage = 1; }
-      else if (field.dataset.waFilter === 'replyType') { replyType = field.value; replyPage = 1; }
+      const btn = event.target.closest('button');
+      if (!btn || btn.disabled || btn.hasAttribute('data-wa-action')) return;
+      const d = btn.dataset;
+      if (d.day) return changeDate(shiftDay(operationsDate,Number(d.day)));
+      if (d.jump) return changeDate(shiftDay(todayIST(),Number(d.jump)));
+      if (d.queue) {
+        reset();
+        view.tab = d.queue;
+        view.status = '';
+        notice('');
+      } else if (d.page) {
+        reset();
+        view.page = Number(d.page);
+      } else if (d.pick) Object.assign(view,{selected:d.pick,explicit:true,closed:false});
+      else if ('closeDetail' in d) Object.assign(view,{closed:true,explicit:false});
       else return;
       operationsController.redraw();
-    };
-    panel.querySelector('.wa-body').addEventListener('input', event => { if (event.target.tagName === 'INPUT') updateFilter(event); });
-    panel.querySelector('.wa-body').addEventListener('change', event => { if (event.target.tagName === 'SELECT') updateFilter(event); });
-    date.onchange = () => { if (date.value) { operationsDate = date.value; replyPage = 1; attentionPage = 1; operationsController.refresh(); } };
+      if (d.pick) {
+        body.querySelector('[data-close-detail]')?.focus({preventScroll:true});
+        body.querySelector('.wi-detail')?.scrollIntoView({block:'nearest'});
+      }
+      if ('closeDetail' in d) body.querySelector('[data-pick="'+CSS.escape(view.selected)+'"]')?.focus();
+    });
+    body.addEventListener('input', event => {
+      if (event.target.dataset.waFilter !== 'query' || event.isComposing) return;
+      reset();
+      view.query = event.target.value;
+      operationsController.redraw();
+    });
+    body.addEventListener('change', event => {
+      if (event.target.matches('.wa-date')) return changeDate(event.target.value);
+      if (event.target.dataset.waFilter !== 'status') return;
+      reset();
+      view.status = event.target.value;
+      operationsController.redraw();
+    });
     panel.querySelector('[data-wa-refresh]').onclick = () => operationsController.refresh();
-    mountTherapyNames(panel.querySelector('.panel-body'), options, notice);
+    mountTherapyNames(settings, options, notice);
   }
 
-  // Malayalam therapy names: converted once and used in every later message; staff can correct one.
   function mountTherapyNames(parent, options, notice) {
     const box = document.createElement('details');
     box.className = 'wa-detail wa-names';

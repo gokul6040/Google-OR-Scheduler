@@ -5,7 +5,7 @@
 (() => {
   const root = $("#view-fixed");
   if (!root) return;
-  const view = { data: null, location: "", start: "", day: 0, request: 0, issueType: "", issueTherapist: "", issueDay: "", issueChild: "" };
+  const view = { data: null, location: "", start: "", day: 0, tab: "timetable", request: 0, issueType: "", issueTherapist: "", issueDay: "", issueChild: "" };
   // Issue filters, most important first. The codes come from services/fixed_schedule.py.
   const ISSUE_TYPES = [
     ["Inactive child", ["CHILD_INACTIVE", "CHILD_NOT_FOUND"]],
@@ -52,6 +52,17 @@
     }
   }
 
+  function selectTab(name, focus = false) {
+    view.tab = name;
+    for (const tab of $$("[data-fixed-tab]", root)) {
+      const selected = tab.dataset.fixedTab === name;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      $(`#${tab.getAttribute("aria-controls")}`, root).hidden = !selected;
+      if (selected && focus) tab.focus();
+    }
+  }
+
   function render() {
     const data = view.data;
     const centre = data.locations.length ? `<div class="shift-centre-picker meetings-centre"><label for="fixedCentre">Centre</label>
@@ -64,19 +75,38 @@
     }
     const issues = data.issues.length;
     root.insertAdjacentHTML("beforeend", `
+      <div class="fixed-navigation">
+        <div role="tablist" aria-label="Fixed Schedule">
+          <button type="button" role="tab" id="fixedTimetableTab" data-fixed-tab="timetable" aria-controls="fixedTimetable">Timetable</button>
+          <button type="button" role="tab" id="fixedIssuesTab" data-fixed-tab="issues" aria-controls="fixedIssues">Issues <span>${issues}</span></button>
+        </div>
+        <label class="fixed-start">Timetable from<input type="date" id="fixedStart" value="${data.startDate}" min="${data.earliestStart}"></label>
+      </div>
+      <section id="fixedTimetable" role="tabpanel" aria-labelledby="fixedTimetableTab">
       <div class="fixed-note"><div><strong>Daily use: ${data.inUse ? "On" : "Off"}</strong><span>${data.inUse
         ? (data.inUseFrom ? "Effective from " + data.inUseFrom + ". " : "") + "At 2 AM, the next day’s visits are copied from this timetable. For a change to one day only, use the Schedule calendar."
-        : "The planner makes this centre’s daily visits. This timetable creates no visits or messages until you turn it on."}</span><span>Changes here repeat every week.</span></div>
+        : "The planner creates daily visits. This timetable won’t create visits or messages until you turn it on."}</span><span>Changes here repeat every week.</span></div>
         <button type="button" class="${data.inUse ? "secondary-button" : "primary-button"}" id="fixedSwitch">Turn ${data.inUse ? "off" : "on"}</button></div>
       <div class="schedule-toolbar">
         <div class="perspective-switcher fixed-days" role="group" aria-label="Choose day">${data.days.map((day) =>
           `<button type="button" data-fixed-day="${day.weekday}" class="${day.weekday === view.day ? "active" : ""}" aria-pressed="${day.weekday === view.day}">${escapeHtml(day.name)}</button>`).join("")}</div>
-        <label class="fixed-start">Timetable from<input type="date" id="fixedStart" value="${data.startDate}" min="${data.earliestStart}"></label>
-        <button type="button" class="secondary-button" id="fixedIssuesButton" ${issues ? "" : "disabled"}>${icon("alert")}${issues ? `${issues} issue${issues === 1 ? "" : "s"}` : "No issues"}</button>
       </div>
       <div class="calendar-summary" id="fixedSummary"></div>
       <div class="calendar-surface fixed-surface" id="fixedSurface"></div>
+      </section>
       ${issuesPanel()}`);
+    selectTab(view.tab);
+    const tabs = $$("[data-fixed-tab]", root);
+    tabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => selectTab(tab.dataset.fixedTab));
+      tab.addEventListener("keydown", (event) => {
+        const next = { ArrowLeft: (index + tabs.length - 1) % tabs.length,
+          ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        selectTab(tabs[next].dataset.fixedTab, true);
+      });
+    });
     renderDay();
     $("#fixedCentre", root).addEventListener("change", (event) => { view.location = event.target.value; clearIssueFilters(); load(); });
     $("#fixedStart", root).addEventListener("change", (event) => {
@@ -86,7 +116,6 @@
     });
     $$("[data-fixed-day]", root).forEach((button) => button.addEventListener("click", () => showDay(Number(button.dataset.fixedDay))));
     $("#fixedSwitch", root).addEventListener("click", openSwitch);
-    $("#fixedIssuesButton", root).addEventListener("click", () => $("#fixedIssues", root).scrollIntoView({ behavior: "smooth" }));
     renderIssues();
     [["issueTherapist", "change"], ["issueDay", "change"], ["issueChild", "input"]].forEach(([name, type]) =>
       $(`#${name}`, root)?.addEventListener(type, (event) => { view[name] = event.target.value; renderIssues(); }));
@@ -108,6 +137,7 @@
       const button = event.target.closest("[data-issue-entry]");
       if (!button) return;
       const entry = entryById(button.dataset.issueEntry);
+      selectTab("timetable");
       showDay(entry.weekday);
       const card = $(`[data-fixed-entry="${entry.id}"]`, root);
       card?.scrollIntoView({ block: "center", inline: "center" });
@@ -225,7 +255,8 @@
         <label>Therapist<select id="issueTherapist"><option value="">All therapists</option>${optionList(therapists.map((name) => ({ id: name, name })), view.issueTherapist)}</select></label>
         <label>Day<select id="issueDay"><option value="">All days</option>${optionList(days.filter((day) => issueDays.has(String(day.weekday))).map((day) => ({ id: day.weekday, name: day.name })), view.issueDay)}</select></label>
         <label>Child<input id="issueChild" type="search" placeholder="Name or ID" autocomplete="off" value="${escapeHtml(view.issueChild)}"></label></div>` : "";
-    return `<section class="panel fixed-issues" id="fixedIssues" aria-labelledby="fixedIssuesTitle"><div class="panel-header"><div><h2 id="fixedIssuesTitle">Issues</h2><p>Differences between this timetable, the children’s plans and the clinicians’ shifts, for all six days.</p></div></div>
+    return `<section class="panel fixed-issues" id="fixedIssues" role="tabpanel" aria-labelledby="fixedIssuesTab" tabindex="0">
+      <div class="panel-header"><div><h2>Weekly review</h2><p>Monday to Saturday · From ${shortDate(view.data.startDate)}</p></div></div>
       ${fields}<div id="fixedIssueList"></div></section>`;
   }
 
@@ -233,7 +264,7 @@
     const { issues } = view.data;
     const list = $("#fixedIssueList", root);
     if (!issues.length) {
-      list.innerHTML = '<p class="panel-body meeting-empty">Nothing to review.</p>';
+      list.innerHTML = '<p class="panel-body meeting-empty">No issues found across all six days.</p>';
       return;
     }
     const query = searchKey(view.issueChild);

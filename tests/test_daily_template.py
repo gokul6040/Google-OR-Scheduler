@@ -108,6 +108,23 @@ def test_a_saved_offer_carries_the_new_format_and_staff_see_the_real_text(flow):
     assert "Tomorrow's Therapy Sessions" in shown and "നാളത്തെ തെറാപ്പി സെഷനുകൾ" in shown and "🟪" in shown and "{" not in shown
 
 
+def test_accepted_template_copy_survives_template_edits(flow, monkeypatch):
+    offer, payload = published(flow)
+    original = template.message_preview(payload)
+    with flow.sessions() as session:
+        key = hashlib.sha256(f"offer:{offer.token}".encode()).hexdigest()
+        job_id = session.scalar(select(FlowJob.id).where(FlowJob.event_key == key))
+    # Exercise acceptance with a fictional provider ID, without calling a sender.
+    monkeypatch.setattr(flow, "live", True)
+    monkeypatch.setattr(flow, "message_mode", "template")
+    flow._sent(job_id, "OFFER", payload, "fake-provider-id")
+    monkeypatch.setattr(template, "DAILY_BODY", "Edited template")
+    saved = next(o for o in flow.state(DAY)["offers"] if o["token"] == offer.token)
+    assert saved["accepted_body"] == original
+    assert saved["accepted_format"] == "template"
+    assert saved["accepted_at"]
+
+
 def test_help_leaves_the_visit_unanswered_and_lists_it_once_for_staff(flow):
     offer, _ = published(flow)
     press(flow, offer, "HELP", 1)

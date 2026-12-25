@@ -304,7 +304,10 @@ async function initialize() {
     badge.hidden = !state.overview.needsAttention;
     await loadSchedule();
     const requestedView = new URLSearchParams(location.search).get("view");
-    if (["fixed", "overview", "patients", "team", "meetings", "holidays", "operations"].includes(requestedView)) setView(requestedView);
+    if (["fixed", "overview", "patients", "team", "meetings", "holidays", "operations"].includes(requestedView)) {
+      const tab = new URLSearchParams(location.search).get("tab");
+      setView(requestedView, tab === "whatsapp" ? {operationsTab: tab} : {});
+    }
   } catch (error) {
     $("#calendarSurface").innerHTML = errorState(error.message);
   }
@@ -669,76 +672,201 @@ function bindEmptyAction() {
 const scheduleObserver = new MutationObserver(bindEmptyAction);
 scheduleObserver.observe($("#calendarSurface"), { childList: true });
 
-async function loadOverviewView() {
+const dailyView = { centre: "", request: 0, timer: null };
+function clearDailyFilters() {
+  Object.assign(dailyView, { search: "", therapist: "", therapy: "", status: "", page: 1 });
+}
+
+async function loadOverviewView(refresh = false) {
   const root = $("#view-overview");
-  root.innerHTML = `<div class="loading-state"><span class="spinner"></span>Loading today’s overview…</div>`;
+  const request = ++dailyView.request;
+  clearTimeout(dailyView.timer);
+  if (!refresh) {
+    clearDailyFilters();
+    dailyView.centre ||= state.filters.location;
+    root.innerHTML = '<div class="loading-state"><span class="spinner"></span>Loading today’s overview…</div>';
+  }
+  const current = () => state.activeView === "overview" && request === dailyView.request;
   try {
-    state.overview = await api("/api/overview");
-    const todaySchedule = await api(`/api/schedule?start=${state.overview.today}&days=1`);
-    const todayAppointments = todaySchedule.appointments;
-    const filterOptions = (field) => [...new Set(todayAppointments.map((item) => item[field]).filter(Boolean))]
-      .sort((left, right) => left.localeCompare(right))
-      .map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("");
-    root.innerHTML = `${pageHeading("", "Today at EIC", `<button class="primary-button" data-overview-schedule>${icon("calendar")}Open calendar</button>`)}
-      <div class="metric-grid">
-        ${metricCard("Appointments today", state.overview.appointmentsToday, "Across the clinical team")}
-        ${metricCard("Active patients", state.overview.patients, `${state.overview.activeRequirements.toLocaleString("en-IN")} active therapy requirements`)}
-        ${metricCard("Clinical team", state.overview.therapists, "Across all therapy departments", "accent")}
-        ${metricCard("Needs attention", state.overview.needsAttention, "Released or disrupted appointments", state.overview.needsAttention ? "warn" : "")}
-      </div>
-      <div class="content-grid">
-        <section class="panel"><div class="panel-header"><div><h2>Today’s sessions</h2><p>${formatDate(parseLocalDate(state.overview.today), { weekday: "long", day: "numeric", month: "long" })}</p></div><span class="soft-pill" id="overviewSessionCount">${todayAppointments.length} appointments</span></div>
-          <div class="overview-session-filters" aria-label="Filter today’s sessions">
-            <label>Branch<select id="overviewBranchFilter"><option value="">All branches</option>${filterOptions("location")}</select></label>
-            <label>Therapist<select id="overviewTherapistFilter"><option value="">All therapists</option>${filterOptions("therapistName")}</select></label>
-            <label>Patient<select id="overviewPatientFilter"><option value="">All patients</option>${filterOptions("patientName")}</select></label>
-            <button class="secondary-button overview-filter-clear" type="button" id="clearOverviewFilters">Clear filters</button>
-          </div>
-          <div id="overviewSessionList"></div>
-        </section>
-        <aside class="panel"><div class="panel-header"><div><h2>Planning readiness</h2><p>Current local workspace</p></div></div><div class="panel-body">
-          <div class="detail-list">
-            <div class="detail-item"><span>${icon("patients")}</span><div><small>Patient records</small><strong>${state.overview.patients.toLocaleString("en-IN")} ready</strong></div></div>
-            <div class="detail-item"><span>${icon("team")}</span><div><small>Active therapists</small><strong>${state.overview.therapists.toLocaleString("en-IN")} available</strong></div></div>
-            <div class="detail-item"><span>${icon("activity")}</span><div><small>Import warnings</small><strong>${state.overview.importWarnings.toLocaleString("en-IN")} recorded for review</strong></div></div>
-          </div>
-        </div></aside>
-      </div>`;
-    $('[data-overview-schedule]').addEventListener("click", () => setView("schedule"));
-    makeSearchableSelect($("#overviewBranchFilter", root), "Search branches");
-    makeSearchableSelect($("#overviewTherapistFilter", root), "Search therapists");
-    makeSearchableSelect($("#overviewPatientFilter", root), "Search patients");
-    const renderTodaySessions = () => {
-      const branch = $("#overviewBranchFilter", root).value;
-      const therapist = $("#overviewTherapistFilter", root).value;
-      const patient = $("#overviewPatientFilter", root).value;
-      const matching = todayAppointments.filter((item) => (
-        (!branch || item.location === branch)
-        && (!therapist || item.therapistName === therapist)
-        && (!patient || item.patientName === patient)
-      ));
-      const visible = matching.slice(0, 8);
-      $("#overviewSessionCount", root).textContent = `${matching.length} appointment${matching.length === 1 ? "" : "s"}`;
-      $("#overviewSessionList", root).innerHTML = visible.length
-        ? `<div>${visible.map((item) => `<button class="agenda-row" data-overview-appointment="${item.id}"><span class="agenda-time">${escapeHtml(item.time.split("–")[0])}</span><span class="agenda-person"><strong>${escapeHtml(item.patientName)}</strong><small>${escapeHtml(item.patientCode)} · ${escapeHtml(item.therapy)}</small></span><span class="agenda-clinician"><strong>${escapeHtml(item.therapistName)}</strong><small>${escapeHtml(item.therapistCode)}</small></span><span class="soft-pill">${escapeHtml(item.location)}</span><span class="status-pill status-${item.status.toLowerCase()}">${escapeHtml(formatStatus(item.status))}</span>${icon("chevron-right")}</button>`).join("")}</div>${matching.length > visible.length ? `<p class="overview-session-note">Showing the first ${visible.length} matching sessions.</p>` : ""}`
-        : `<div class="panel-empty overview-empty">${icon("calendar")}<strong>No sessions match these filters</strong><span>Clear one or more filters to see today’s appointments.</span></div>`;
-      $$('[data-overview-appointment]', root).forEach((button) => button.addEventListener("click", () => {
-        const item = todayAppointments.find((appointment) => String(appointment.id) === button.dataset.overviewAppointment);
-        if (item) openAppointment(item);
-      }));
+    const data = await api(`/api/daily-overview?centre=${encodeURIComponent(dailyView.centre)}`);
+    if (!current()) return;
+    if (!data.centre) {
+      root.innerHTML = '<h1 id="overviewTitle">Daily overview</h1><p>No active centres available.</p>';
+      return;
+    }
+    if (refresh && root.querySelector("dialog[open]")) return;
+    const focused = refresh && root.contains(document.activeElement) ? document.activeElement : null;
+    const selection = focused?.tagName === "INPUT" ? [focused.selectionStart, focused.selectionEnd] : null;
+    dailyView.centre = String(data.centre.id);
+    renderDailyOverview(root, data);
+    if (focused?.id) {
+      const field = document.getElementById(focused.id);
+      field?.focus({preventScroll:true});
+      if (selection) field?.setSelectionRange(...selection);
+    }
+  } catch (error) {
+    if (!current()) return;
+    root.innerHTML = errorState(error.message) + '<button class="secondary-button" data-retry>Reload overview</button>';
+    $("[data-retry]", root).onclick = () => { dailyView.centre = ""; loadOverviewView(); };
+  } finally {
+    if (current()) dailyView.timer = setTimeout(() => {
+      if (current()) loadOverviewView(true);
+    }, 60000);
+  }
+}
+
+function renderDailyOverview(root, data) {
+  const esc = escapeHtml;
+  const { appointments, departments, cancelledSlots, refilledSlots } = data;
+  const capacity = departments.reduce((n, d) => n + d.capacity, 0);
+  const used = departments.reduce((n, d) => n + d.used, 0);
+  const percent = (n, total) => total ? Math.round(n * 100 / total) + "%" : "—";
+  const metric = (label, value, note) => `<div><dt><button data-daily-detail="${label}" aria-label="${label}, ${value}">${label}</button></dt><dd>${value}</dd><small>${note}</small></div>`;
+  const bar = (value, total) => `<span class="day-track" aria-hidden="true"><span style="width:${total ? value * 100 / total : 0}%"></span></span>`;
+  const options = (items, value) => items.map(([id, name]) =>
+    `<option value="${esc(String(id))}" ${String(id) === value ? "selected" : ""}>${esc(name)}</option>`).join("");
+  const choices = (key, id, label) => {
+    const values = new Map(appointments.map(a => [String(a[id]), label(a)]));
+    if (!values.has(dailyView[key])) dailyView[key] = "";
+    return options([...values].sort((a,b) => a[1].localeCompare(b[1])), dailyView[key]);
+  };
+  const date = formatDate(parseLocalDate(data.today), {weekday:"long", day:"numeric", month:"long", year:"numeric"});
+  const updated = new Date().toLocaleTimeString("en-IN",{hour:"numeric", minute:"2-digit", timeZone:"Asia/Kolkata"});
+  root.innerHTML = `<header class="day-head">
+    <div><h1 id="overviewTitle">Daily overview</h1><p>${esc(date)} <span>· Updated ${esc(updated)} IST</span></p></div>
+    <div><label>Centre<select id="overviewBranchFilter">${options(data.centres.map(c => [c.id,c.name]), dailyView.centre)}</select></label>
+    <button class="primary-button" data-overview-schedule>${icon("calendar")}Open calendar</button></div>
+  </header>
+  ${data.holiday ? `<p class="day-closed"><strong>Closed today</strong> · ${esc(data.holiday)}</p>` : ""}
+  <dl class="day-stats">
+    ${metric("Scheduled sessions", appointments.length, "Today’s calendar")}
+    ${metric("Children booked", new Set(appointments.map(a=>a.patientId)).size, "Counted once per child")}
+    ${metric("Therapists working", data.working, "On shift today")}
+    ${metric("Unbooked slots", capacity - used, "Across the full day")}
+    ${metric("Utilisation", percent(used, capacity), capacity ? `${used} of ${capacity} slots booked` : data.holiday ? "Centre closed" : "No shift capacity")}
+  </dl>
+  <div class="day-analysis">
+    <section class="day-block"><h2>Department utilisation</h2>
+      ${capacity ? `<div class="day-bars">${departments.map(d=>`<div><span>${esc(d.name)}</span>${bar(d.used,d.capacity)}<small>${d.used} / ${d.capacity}</small><strong>${percent(d.used,d.capacity)}</strong></div>`).join("")}</div>`
+      : `<p class="day-muted">${data.holiday ? "Closed for the day." : "No shifts available today."}</p>`}
+    </section>
+    <section class="day-block day-recovery"><h2>Cancellation recovery</h2>
+      ${cancelledSlots ? `<div class="day-recovered"><strong>${percent(refilledSlots,cancelledSlots)}</strong> of ${cancelledSlots} cancelled slots refilled</div>
+        ${bar(refilledSlots,cancelledSlots)}
+        <div class="day-split"><span>Refilled <b>${refilledSlots}</b></span><span>Not refilled <b>${cancelledSlots-refilledSlots}</b></span></div>`
+        : '<p class="day-muted">No cancelled slots today.</p>'}
+    </section>
+  </div>
+  <section class="day-block day-bookings">
+    <h2>Today’s appointments <span id="overviewSessionCount"></span></h2>
+    <div class="day-tools">
+      <input type="search" id="overviewPatientFilter" aria-label="Search by patient name or ID" placeholder="Search patient name or ID" value="${esc(dailyView.search)}">
+      <select id="overviewTherapistFilter" aria-label="Therapist"><option value="">All therapists</option>${choices("therapist","therapistId",a=>a.therapistName)}</select>
+      <select id="overviewTherapyFilter" aria-label="Therapy"><option value="">All therapies</option>${choices("therapy","departmentId",a=>a.therapy)}</select>
+      <select id="overviewStatusFilter" aria-label="Status"><option value="">All statuses</option>${choices("status","status",a=>formatStatus(a.status))}</select>
+      <button id="clearOverviewFilters">Clear filters</button>
+    </div><div id="overviewSessionList"></div>
+  </section>`;
+  $("#overviewBranchFilter",root).onchange = event => {
+    dailyView.centre = event.target.value;
+    loadOverviewView();
+  };
+  $("[data-overview-schedule]", root).onclick = () => {
+    state.overview.today = data.today;
+    state.currentDate = parseLocalDate(data.today);
+    state.filters = { therapist:"", patient:"", department:"", location:dailyView.centre, status:"", search:"" };
+    setView("schedule");
+    loadSchedule();
+  };
+
+  $(".day-stats",root).onclick = event => {
+    const button = event.target.closest("[data-daily-detail]");
+    if (!button) return;
+    const label = button.dataset.dailyDetail;
+    if (label === "Scheduled sessions") {
+      $("#clearOverviewFilters",root).click();
+      dailyView.page = 1;
+      renderTodaySessions();
+      $(".day-bookings",root).scrollIntoView({block:"start"});
+      $("#overviewPatientFilter",root).focus({preventScroll:true});
+      return;
+    }
+    const children = label === "Children booked";
+    const people = new Map();
+    for (const a of appointments) {
+      if (!people.has(a.patientId)) people.set(a.patientId,{name:a.patientName,code:a.patientCode,times:[]});
+      people.get(a.patientId).times.push(a.time + " · " + a.therapy);
+    }
+    const rows = children ? [...people.values()].sort((a,b)=>a.name.localeCompare(b.name))
+      : data.clinicians.filter(c=>label!=="Unbooked slots" || c.free.length);
+    const dialog = document.createElement("dialog");
+    dialog.className = "day-detail";
+    dialog.setAttribute("aria-labelledby","dailyDetailTitle");
+    dialog.innerHTML = `<header><div><h2 id="dailyDetailTitle">${esc(label)}</h2>
+      <small>${esc(data.centre.name)} · ${esc(date)}</small></div>
+      <button class="secondary-button compact-button" type="button">Close</button></header>
+      <ul>${rows.map(r=>`<li><div><strong>${esc(r.name)}</strong><small>${esc(children?r.code:r.department)}</small></div>
+        <div>${children ? r.times.map(esc).join("<br>") :
+          `<b>${r.capacity-r.free.length} of ${r.capacity} booked</b>
+          <small>${r.free.length ? "Unbooked · "+r.free.map(esc).join(", ") : "Fully booked"}</small>`}</div></li>`).join("")}
+      ${rows.length?"":"<li>No matching records for today.</li>"}</ul>`;
+    root.append(dialog);
+    $("button",dialog).onclick = () => dialog.close();
+    dialog.onclose = () => { dialog.remove(); button.focus({preventScroll:true}); };
+    dialog.showModal();
+  };
+
+  function renderTodaySessions() {
+    const query = searchKey(dailyView.search);
+    const matches = appointments.filter(a =>
+      (!query || searchKey(a.patientName + " " + a.patientCode).includes(query)) &&
+      (!dailyView.therapist || String(a.therapistId) === dailyView.therapist) &&
+      (!dailyView.therapy || String(a.departmentId) === dailyView.therapy) &&
+      (!dailyView.status || a.status === dailyView.status));
+    const size = 15;
+    const pages = Math.max(1,Math.ceil(matches.length / size));
+    dailyView.page = Math.min(dailyView.page,pages);
+    const start = (dailyView.page - 1) * size;
+    const list = $("#overviewSessionList",root);
+    $("#overviewSessionCount",root).textContent = matches.length;
+    $("#clearOverviewFilters",root).disabled = !(dailyView.search || dailyView.therapist || dailyView.therapy || dailyView.status);
+    if (!matches.length) {
+      list.innerHTML = `<p class="day-empty">${appointments.length ? "No appointments match these filters." : data.holiday ? "The centre is closed today." : "No appointments scheduled at this centre today."}</p>`;
+      return;
+    }
+    list.innerHTML = `<div class="day-scroll"><table><thead><tr><th>Time</th><th>Patient</th><th>Therapist</th><th>Therapy</th><th>Status</th></tr></thead>
+      <tbody>${matches.slice(start,start + size).map(a=>`<tr data-overview-appointment="${a.id}">
+        <td>${esc(a.time)}</td><td><button>${esc(a.patientName)}</button><small>${esc(a.patientCode)}</small></td>
+        <td>${esc(a.therapistName)}</td><td>${esc(a.therapy)}</td>
+        <td><span class="day-status" data-status="${esc(a.status)}">${esc(formatStatus(a.status))}</span></td></tr>`).join("")}</tbody></table></div>
+        ${pages>1 ? `<footer>${start+1}–${Math.min(start+size,matches.length)} of ${matches.length}
+          <button data-step="-1" ${start===0?"disabled":""}>Previous</button><button data-step="1" ${dailyView.page===pages?"disabled":""}>Next</button></footer>`:""}`;
+    list.onclick = event => {
+      const step = event.target.closest("[data-step]");
+      if (step) {
+        dailyView.page += Number(step.dataset.step);
+        renderTodaySessions();
+        $(".day-bookings",root).scrollIntoView({block:"start"});
+        return;
+      }
+      const row = event.target.closest("[data-overview-appointment]");
+      if (row) openAppointment(matches.find(a=>String(a.id) === row.dataset.overviewAppointment));
     };
-    ["#overviewBranchFilter", "#overviewTherapistFilter", "#overviewPatientFilter"].forEach((selector) => {
-      $(selector, root).addEventListener("change", renderTodaySessions);
-    });
-    $("#clearOverviewFilters", root).addEventListener("click", () => {
-      ["#overviewBranchFilter", "#overviewTherapistFilter", "#overviewPatientFilter"].forEach((selector) => {
-        $(selector, root).value = "";
-        makeSearchableSelect($(selector, root), $(selector, root).closest(".searchable-select")?.dataset.placeholder || "Search");
-      });
+  }
+  for (const [key, field] of [["search","Patient"],["therapist","Therapist"],["therapy","Therapy"],["status","Status"]]) {
+    const input = $(`#overview${field}Filter`, root);
+    input.addEventListener(key==="search"?"input":"change", () => {
+      dailyView[key] = input.value;
+      dailyView.page = 1;
       renderTodaySessions();
     });
+  }
+  $("#clearOverviewFilters",root).onclick = () => {
+    clearDailyFilters();
+    $$(".day-tools input,.day-tools select",root).forEach(el=>el.value="");
     renderTodaySessions();
-  } catch (error) { root.innerHTML = errorState(error.message); }
+  };
+  renderTodaySessions();
 }
 
 function metricCard(label, value, note, style = "") {
