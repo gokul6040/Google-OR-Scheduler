@@ -13,7 +13,7 @@ from flow_test.models import FlowInbox, FlowJob, FlowOffer, FlowSetting
 from services.whatsapp_service import WhatsAppConfigurationError, WhatsAppDeliveryError
 
 
-OUTBOUND = ("OFFER", "TEXT", "HOLIDAY")
+OUTBOUND = ("OFFER", "TEXT", "HOLIDAY", "LEAVE")
 PAUSE_KEY = "whatsapp_configuration_pause"
 
 

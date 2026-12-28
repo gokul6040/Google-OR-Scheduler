@@ -155,6 +155,7 @@ def webhook_event_summary(payload: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+LEAVE_TEMPLATE = "eic_scheduler_therapist_leave"
 HOLIDAY_TEMPLATE = "therapy_cancellation_template"
 
 
@@ -182,6 +183,8 @@ def template_message_payload(
             "messaging_product": "whatsapp", "to": normalized_recipient, "type": "template",
             "template": {"name": HOLIDAY_TEMPLATE, "language": {"code": normalized_language}},
         }
+    if normalized_template_name == LEAVE_TEMPLATE and (len(body_parameters) != 2 or quick_reply_payloads):
+        raise WhatsAppConfigurationError("Leave notices require English and Malayalam lists and no buttons")
     if not body_parameters:
         raise WhatsAppConfigurationError("At least one template body parameter is required")
     if any(not value.strip() for value in body_parameters):

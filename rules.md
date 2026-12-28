@@ -2413,3 +2413,20 @@ and the opt-in `tests/test_zoho_http_reliability.py` Postman HTTP checks.
   direct database jobs remain separate; HTTP automation requires its own machine
   credential and cannot manage user accounts. Production rollout is explicit.
 - Covered by `tests/test_portal_auth.py`; setup and rollout are in `PORTAL_LOGIN.md`.
+
+### Day-before therapist leave notices
+
+- Record sessions skipped because of therapist leave during the Fixed Schedule copy and visits released
+  when staff record therapist absence. Do not change the recurring timetable. Unaffected sessions stay
+  on their normal confirmation and reminder flow. A reply to a pending offer applies only to remaining sessions.
+- With live timed messaging and Fixed Schedule messaging enabled, the worker checks tomorrow from
+  11 AM IST, then every 30 seconds for late changes. Never use tomorrow's notice on the appointment day.
+- Combine uncovered cancellations per child in time order. Use eic_scheduler_therapist_leave (en),
+  without buttons or clinician names. The first parameter lists English therapy names and start/end
+  times and the second uses saved Malayalam names with the same times. Use the daily template's English
+  fallback for an unmapped name. Later notices list only additional cancellations.
+- Recheck before dispatch. A booked replacement covering the same child, centre, therapy and slot
+  prevents that cancellation. When no bookings remain use therapy_cancellation_template without
+  parameters. Hold a full notice if another child on that number still has a booking.
+- Respect the school switch, opt-outs, contact restrictions, patient absence and holiday closures.
+  A centre holiday uses the separate holiday workflow. No outbound messages while WhatsApp is off.

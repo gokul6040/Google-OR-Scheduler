@@ -44,7 +44,7 @@ from services.parent_response_service import (
     process_daily_responses, record_parent_response, weekly_progress,
 )
 from services.whatsapp_service import (
-    HOLIDAY_TEMPLATE, send_reply_buttons, send_template_message, send_text_message,
+    HOLIDAY_TEMPLATE, LEAVE_TEMPLATE, send_reply_buttons, send_template_message, send_text_message,
     sender_settings_from_environment, WhatsAppConfigurationError,
 )
 from services.therapy_schedule_template import (
@@ -230,6 +230,9 @@ class TestTransport:
                     tuple(f"{payload.get('button_prefix', 'ft')}:{payload['token']}:{action}"
                           for action in TEMPLATE_BUTTONS.get(configured, ("YES", "NO", "HELP"))),
                 )
+        elif kind == "LEAVE":
+            template = HOLIDAY_TEMPLATE if payload["full"] else LEAVE_TEMPLATE
+            result = send_template_message(self.sender, recipient, template, "en", tuple(payload["parameters"]))
         elif kind == "HOLIDAY":
             result = send_template_message(self.sender, recipient, HOLIDAY_TEMPLATE, "en", ())
         else:
@@ -806,6 +809,44 @@ class FlowTest(Reliability):
                     "childrenNotPlanned": held_children,
                     "offerDate": target.isoformat() if offers else None}
 
+    def _offer_fields(self, session, patient, items, token, target, malayalam):
+        details = "; ".join(
+            f"{session.get(Department, a.department_id).name} {slot_label(a.slot_index)}"
+            for a in items
+        )
+        therapy_names = list(dict.fromkeys(
+            session.get(Department, a.department_id).name
+            for a in items
+        ))
+        schedule = "\n".join(
+            f"{session.get(Department, a.department_id).name}: "
+            f"{slot_def(a.slot_index).start_time.strftime('%I:%M %p').lstrip('0')}–"
+            f"{slot_def(a.slot_index).end_time.strftime('%I:%M %p').lstrip('0')} IST"
+            for a in items
+        )
+        fields = {
+            "patient": f"TEST ONLY — {patient.name}" if self.is_test else patient.name,
+            "test_only": self.is_test, "reference": token,
+            "patient_code": patient.patient_code,
+            "greeting_name": self.recipient_names.get(patient.patient_code) or patient.name or patient.patient_code,
+            "therapy": " and ".join(therapy_names), "schedule": schedule,
+            "compact_schedule": "\n".join(
+                f"{session.get(Department, a.department_id).name}: "
+                f"{slot_def(a.slot_index).start_time:%H:%M}–{slot_def(a.slot_index).end_time:%H:%M}"
+                for a in items),
+            "date_display": target.strftime("%A, %d %B %Y"),
+            "centre": session.get(Location, items[0].location_id).name, "date": target.isoformat(),
+            "time": slot_label(items[0].slot_index),
+            "visit_details": f"{'TEST ONLY | ' if self.is_test else ''}{target.isoformat()} IST | {details} | Ref {token}",
+        }
+        if uses_daily_template(self):
+            sessions = [(session.get(Department, a.department_id).name,
+                         slot_def(a.slot_index).start_time, slot_def(a.slot_index).end_time) for a in items]
+            fields.update(template_fields(sessions))
+            if self.transport.profile == DAILY_PROFILE:
+                fields.update(daily_fields(sessions, malayalam))
+        return fields
+
     def _publish(self, session, target: date, appointment_id: int | None = None) -> int:
         """Queue offers using the caller's transaction, without sending."""
         from flow_test.zoho_import import require_reconciled_source
@@ -880,41 +921,7 @@ class FlowTest(Reliability):
             )
             session.add(offer)
             session.add_all(FlowOfferAppointment(token=token, appointment_id=a.id) for a in items)
-            details = "; ".join(
-                f"{session.get(Department, a.department_id).name} {slot_label(a.slot_index)}"
-                for a in items
-            )
-            therapy_names = list(dict.fromkeys(
-                session.get(Department, a.department_id).name
-                for a in items
-            ))
-            schedule = "\n".join(
-                f"{session.get(Department, a.department_id).name}: "
-                f"{slot_def(a.slot_index).start_time.strftime('%I:%M %p').lstrip('0')}–"
-                f"{slot_def(a.slot_index).end_time.strftime('%I:%M %p').lstrip('0')} IST"
-                for a in items
-            )
-            fields = {
-                "patient": f"TEST ONLY — {patient.name}" if self.is_test else patient.name,
-                "test_only": self.is_test, "reference": token,
-                "patient_code": patient.patient_code,
-                "greeting_name": self.recipient_names.get(patient.patient_code) or patient.name or patient.patient_code,
-                "therapy": " and ".join(therapy_names), "schedule": schedule,
-                "compact_schedule": "\n".join(
-                    f"{session.get(Department, a.department_id).name}: "
-                    f"{slot_def(a.slot_index).start_time:%H:%M}–{slot_def(a.slot_index).end_time:%H:%M}"
-                    for a in items),
-                "date_display": target.strftime("%A, %d %B %Y"),
-                "centre": session.get(Location, items[0].location_id).name, "date": target.isoformat(),
-                "time": slot_label(items[0].slot_index),
-                "visit_details": f"{'TEST ONLY | ' if self.is_test else ''}{target.isoformat()} IST | {details} | Ref {token}",
-            }
-            if uses_daily_template(self):
-                sessions = [(session.get(Department, a.department_id).name,
-                             slot_def(a.slot_index).start_time, slot_def(a.slot_index).end_time) for a in items]
-                fields.update(template_fields(sessions))
-                if self.transport.profile == DAILY_PROFILE:
-                    fields.update(daily_fields(sessions, malayalam))
+            fields = self._offer_fields(session, patient, items, token, target, malayalam)
             if self.message_mode == "session" and len(format_offer_message(fields)) > 1024:
                 raise ValueError(f"The WhatsApp offer for {patient.patient_code} is too long. Review therapy labels before publishing.")
             outgoing = self._job(session, f"offer:{token}", "OFFER", {
@@ -1326,6 +1333,9 @@ class FlowTest(Reliability):
         """Validate a claimed outbound job before any network request."""
         from flow_test.zoho_import import reconciliation_required
 
+        if job.kind == "LEAVE":
+            from services.leave_notices import prepare_notice
+            return prepare_notice(self, session, job, payload)
         if job.kind == "HOLIDAY":
             from services.holiday_notices import prepare_notice
             return prepare_notice(self, session, job, payload)
@@ -1396,6 +1406,17 @@ class FlowTest(Reliability):
         if job.kind == "OFFER" and self.live and any(
                 a.date < datetime.now(ZoneInfo("Asia/Kolkata")).date() for a in items):
             raise ValueError("Live offers cannot use a past appointment date")
+        if job.kind == "OFFER" and session.scalar(select(AuditLog.id).where(
+                AuditLog.entity == f"offer:{offer.token}", AuditLog.action == "offer_trimmed_for_leave")):
+            from services.therapy_names import names
+            fields = self._offer_fields(session, session.get(Patient, items[0].patient_id), items,
+                                        offer.token, offer.visit_date, names(session))
+            if payload.get("reminder"):
+                for key in ("message_note", "message_context"):
+                    if key in payload["fields"]:
+                        fields[key] = payload["fields"][key]
+            payload["fields"] = fields
+            job.payload = json_text(payload)
         if job.kind == "OFFER" and not prepare_template_job(self, session, job, payload):
             return False
         if job.kind == "OFFER" and self.live and self.message_mode == "session":
@@ -1752,8 +1773,9 @@ class FlowTest(Reliability):
     def queue_template_reminders(self) -> int:
         """Queue due reminders; sending remains the existing worker's job."""
         from services.holiday_notices import queue_notices
+        from services.leave_notices import queue_notices as queue_leave
         reminders = queue_daily_reminders(self)
-        return reminders + queue_notices(self)
+        return reminders + queue_notices(self) + queue_leave(self)
 
     def _dispatch_batch(self, size: int, job_id: int | None = None,
                         *, kinds: tuple = OUTBOUND, acknowledgments: bool = False) -> int:

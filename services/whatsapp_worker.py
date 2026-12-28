@@ -75,7 +75,7 @@ def run_worker(flow, stop: threading.Event) -> None:
                                 f"{name}={count}" for name, count in removed.items() if count), flush=True)
                     except Exception as exc:
                         print(f"Retention clean-up error type={type(exc).__name__}", flush=True)
-                flow._dispatch_batch(flow.send_batch_size, kinds=("OFFER", "HOLIDAY"))
+                flow._dispatch_batch(flow.send_batch_size, kinds=("OFFER", "HOLIDAY", "LEAVE"))
             except Exception as exc:
                 print(f"WhatsApp sender error type={type(exc).__name__}", flush=True)
             stop.wait(0.2)

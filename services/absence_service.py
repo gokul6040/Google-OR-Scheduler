@@ -32,6 +32,10 @@ def mark_therapist_absent(session, therapist_id, absence_date, reason, start_slo
         affected = [item for item in affected if start_slot <= item.slot_index <= end_slot]
     for appointment in affected:
         appointment.status = AppointmentStatus.NEEDS_RESCHEDULING
+    if affected:
+        from services.leave_notices import record_leave, trim_offers
+        record_leave(session, absence_date, affected)
+        trim_offers(session, absence_date, affected)
     session.add(AuditLog(
         action="therapist_marked_absent", entity=f"therapist:{therapist_id}",
         new_value=f"date={absence_date}; affected={len(affected)}",

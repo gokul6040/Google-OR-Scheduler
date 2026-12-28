@@ -224,6 +224,8 @@ def copy_centre(session: Session, target: date, centre: Location, *, schedule_di
         elif doctor is None or not doctor.active or doctor.location_id != centre.id:
             reason = "the clinician is inactive or at another centre"
         elif _away(doctor_away[row.therapist_id], row.slot_index):
+            from services.leave_notices import record_leave
+            record_leave(session, target, [row])
             reason = "the clinician is absent"
         elif _away(child_away[row.patient_id], row.slot_index):
             reason = "the child is absent"
