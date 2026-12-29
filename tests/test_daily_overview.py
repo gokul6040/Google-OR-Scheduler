@@ -91,3 +91,41 @@ def test_archiving_releases_preserves_history_and_new_requests(flow, monkeypatch
         records[0].updated_at += timedelta(days=1)
     assert web_app.overview_payload(MONDAY)["needsAttention"] == 2
     assert len(web_app.operations_payload(MONDAY)["needsRescheduling"]) == 2
+
+
+def test_clear_all_rechecks_list_and_keeps_appointments(flow, monkeypatch):
+    from contextvars import ContextVar
+
+    import pytest
+
+    from database.models import AuditLog
+
+    context = {"sessions": flow.sessions, "admin_user": "test_manager"}
+    monkeypatch.setattr(web_app, "WORKSPACE_CONTEXT", ContextVar("workspace", default=context))
+    child, doctor, therapy, centre = plans(flow)[0]
+    with flow.sessions.begin() as session:
+        req = session.scalar(select(TreatmentRequirement.id).where(TreatmentRequirement.patient_id == child))
+        for slot, status in enumerate((AppointmentStatus.NEEDS_RESCHEDULING, AppointmentStatus.CANCELLED_PATIENT,
+                                      AppointmentStatus.CONFIRMED)):
+            session.add(Appointment(patient_id=child, therapist_id=doctor, department_id=therapy,
+                                    location_id=centre, treatment_requirement_id=req,
+                                    date=MONDAY - timedelta(days=slot * 60), slot_index=slot, status=status))
+    original = web_app.operations_payload(MONDAY)
+    assert len(original["needsRescheduling"]) == 2
+    with flow.sessions.begin() as session:
+        session.scalar(select(Appointment).where(Appointment.slot_index == 0)).slot_index = 3
+    with pytest.raises(web_app.ApiError) as conflict:
+        web_app.clear_rescheduling(original["reschedulingVersion"])
+    assert conflict.value.status == 409
+    assert web_app.overview_payload(MONDAY)["needsAttention"] == 2
+    current = web_app.operations_payload(MONDAY)
+    assert web_app.clear_rescheduling(current["reschedulingVersion"]) == {"cleared": 2}
+    assert web_app.operations_payload(MONDAY)["needsRescheduling"] == []
+    assert web_app.overview_payload(MONDAY)["needsAttention"] == 0
+    with flow.sessions.begin() as session:
+        logs = list(session.scalars(select(AuditLog).where(AuditLog.action == "rescheduling_archived")))
+        assert [log.user for log in logs] == ["test_manager", "test_manager"]
+        rows = list(session.scalars(select(Appointment).order_by(Appointment.slot_index)))
+        assert [a.status.value for a in rows] == ["CANCELLED_PATIENT", "CONFIRMED", "NEEDS_RESCHEDULING"]
+        rows[0].updated_at += timedelta(days=1)
+    assert [row["id"] for row in web_app.operations_payload(MONDAY)["needsRescheduling"]] == [current["needsRescheduling"][0]["id"]]

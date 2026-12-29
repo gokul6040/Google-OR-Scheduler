@@ -46,6 +46,8 @@ def clinic(db_session):
             return self.save(body) if save else check_change(s, body, today=TODAY)
 
         def save(self, body):
+            if body["action"] == "remove":
+                body["removalVersion"] = check_change(s, body, today=TODAY)["removalVersion"]
             result = save_change(s, body, actor="tester", today=TODAY)
             s.commit()
             return result

@@ -14,8 +14,10 @@ This module only stores and checks the timetable. It never creates visits or mes
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+import hashlib
 import json
 from zoneinfo import ZoneInfo
 
@@ -119,8 +121,11 @@ class Book:
 
         session = self.session
         if table_present(session):
-            self.items = [_placement(row) for row in session.scalars(
-                select(FixedScheduleEntry).order_by(FixedScheduleEntry.id))]
+            rows = session.scalars(select(FixedScheduleEntry).order_by(FixedScheduleEntry.id))
+            self.created_at = {}
+            for row in rows:
+                self.items.append(_placement(row))
+                self.created_at[row.id] = row.created_at
         self.patients = {row.id: row for row in session.scalars(select(Patient))}
         self.therapists = {row.id: row for row in session.scalars(select(Therapist))}
         self.departments = {row.id: row for row in session.scalars(select(Department))}
@@ -172,9 +177,10 @@ class Book:
                    - self.weekly_count(patient_id, row.department_id, start)).department_id
 
     # ------------------------------------------------------------------ checks
-    def blocks(self, item: Placement) -> list[dict]:
+    def blocks(self, item: Placement, *, child_label: Callable[[int], str] | None = None) -> list[dict]:
         """Reasons this slot can never be used as it is."""
         found = []
+        describe_child = child_label or self.child
 
         def block(code: str, message: str) -> None:
             found.append({"code": code, "level": "block", "message": message})
@@ -184,7 +190,7 @@ class Book:
         if child is None:
             block("CHILD_NOT_FOUND", "This child is not in the app.")
         elif not child.active:
-            block("CHILD_INACTIVE", f"{self.child(item.patient_id)} is inactive.")
+            block("CHILD_INACTIVE", f"{describe_child(item.patient_id)} is inactive.")
         if doctor is None:
             block("THERAPIST_NOT_FOUND", "This clinician is not in the app.")
         elif not doctor.active:
@@ -202,13 +208,13 @@ class Book:
                 when += f" from {_nice(other.start_date)}"
             if other.therapist_id == item.therapist_id:
                 block("THERAPIST_BOOKED", f"{self.doctor(item.therapist_id)} already has "
-                                          f"{self.child(other.patient_id)} on {when}.")
+                                          f"{describe_child(other.patient_id)} on {when}.")
             if other.patient_id == item.patient_id:
-                block("CHILD_BOOKED", f"{self.child(item.patient_id)} is already with "
+                block("CHILD_BOOKED", f"{describe_child(item.patient_id)} is already with "
                                       f"{self.doctor(other.therapist_id)} on {when}.")
         return found
 
-    def warnings(self, item: Placement) -> list[dict]:
+    def warnings(self, item: Placement, *, child_label: Callable[[int], str] | None = None) -> list[dict]:
         """Differences from the child's plan or the clinician's shift; staff decide.
 
         The number of weekly sessions is not one of them (user decision, 23 Dec 2026).
@@ -218,7 +224,8 @@ class Book:
         def warn(code: str, message: str) -> None:
             found.append({"code": code, "level": "warning", "message": message})
 
-        child, doctor = self.child(item.patient_id), self.doctor(item.therapist_id)
+        child = (child_label or self.child)(item.patient_id)
+        doctor = self.doctor(item.therapist_id)
         therapy, day = self.therapy(item.department_id), DAY_NAMES[item.weekday]
         plans = self.plans[item.patient_id]
         matching = [row for row in plans if row.department_id == item.department_id]
@@ -353,6 +360,7 @@ class Change:
     problems: list[dict]
     therapies: list[dict]
     summary: dict
+    removals: tuple[Placement, ...] = ()
 
     @property
     def blocked(self) -> bool:
@@ -382,7 +390,24 @@ def _read_change(session: Session, body: dict, today: date) -> Change:
             raise ValueError("This slot has changed. Refresh the timetable and try again.")
     if action == "remove":
         when = first_day(start, old.weekday)
-        return Change(action, start, old, None, [], [], _summary(book, old, None, when))
+        group = sorted((item for item in book.items if item.location_id == location_id
+                        and item.patient_id == old.patient_id and item.weekday == old.weekday
+                        and _covers(item, when)), key=lambda item: _hhmm(item.slot_index))
+        summary = _summary(book, old, None, when)
+        summary["daySessions"] = [{"id": item.id, **_summary(book, item, None, when)["from"]} for item in group]
+        # SQLite can reuse an ID after deletion. Bind the review to the actual sessions,
+        # their creation times, the selected row and the effective date.
+        snapshot = [start, old.id, summary["daySessions"],
+                    [(vars(item), book.created_at[item.id]) for item in group]]
+        summary["removalVersion"] = hashlib.sha256(
+            json.dumps(snapshot, sort_keys=True, default=str).encode()
+        ).hexdigest()
+        scope = body.get("removeScope", "single")
+        if scope not in ("single", "day"):
+            raise ValueError("Choose this session or all sessions on this day.")
+        if scope == "day" and body.get("reviewedIds") != [item.id for item in group]:
+            raise ValueError("The sessions changed. Reopen Remove to review them again.")
+        return Change(action, start, old, None, [], [], summary, tuple(group) if scope == "day" else (old,))
 
     if action == "replace":
         weekday, slot, therapist_id = old.weekday, old.slot_index, old.therapist_id
@@ -431,7 +456,16 @@ def _read_change(session: Session, body: dict, today: date) -> Change:
     book.items = [*book.items, new]
     problems += book.warnings(new)
     therapies = [{"id": value, "name": book.therapy(value), "selected": value == department_id} for value in choices]
-    return Change(action, start, old, new, problems, therapies, _summary(book, old, new, when))
+    summary = _summary(book, old, new, when)
+    if action == "add":
+        summary["reviewPlan"] = (
+            not problems and slot in centre_timetable(session, location_id).order
+            and any(row.department_id == department_id and row.assigned_therapist_id == therapist_id
+                    and row.location_id in (None, location_id) for row in book.plans[patient_id])
+            and book.weekly_count(patient_id, department_id, start) <= book.weekly_target(patient_id, department_id)
+            and sum(i.patient_id == patient_id and i.department_id == department_id and i.weekday == weekday
+                    and _covers(i, when) for i in book.items) == 1)
+    return Change(action, start, old, new, problems, therapies, summary)
 
 
 def _summary(book: Book, old: Placement | None, new: Placement | None, when: date) -> dict:
@@ -482,8 +516,18 @@ def store(session: Session, action: str, start: date, old: Placement | None, new
 def save_change(session: Session, body: dict, *, actor: str, today: date | None = None) -> dict:
     """Save one checked change; a blocked change is refused."""
     _prepare_write(session)
+    if body.get("action") == "remove":
+        connection = session.connection()
+        if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
     change = _read_change(session, body, today or today_ist())
+    if change.removals and body.get("removalVersion") != change.summary["removalVersion"]:
+        raise ValueError("The sessions changed or the review expired. Refresh the timetable and review again.")
     if change.blocked:
         raise ValueError(" ".join(p["message"] for p in change.problems if p["level"] == "block"))
+    if change.removals:
+        for item in change.removals:
+            store(session, "remove", change.start, item, None, actor)
+        return {**change.payload(), "entryId": None, "removed": len(change.removals)}
     entry_id = store(session, change.action, change.start, change.old, change.new, actor)
     return {**change.payload(), "entryId": entry_id}

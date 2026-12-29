@@ -781,6 +781,27 @@ def test_fixed_schedule_routes_use_the_workflow_store_and_never_make_visits(root
     assert status == 200 and b"fixedSchedule" in script
 
 
+def test_fixed_removal_requires_current_review_across_requests(root_main):
+    view = payload("/api/fixed-schedule")[1]
+    doctor = view["therapists"][0]
+    base = {"locationId": view["locationId"], "startDate": view["startDate"]}
+    add = dict(base, action="add", weekday=0, therapistId=doctor["id"], patientId=view["patients"][0]["id"])
+    save = "/api/fixed-schedule/change"
+    check = "/api/fixed-schedule/check"
+    first = payload(save, dict(add, slot=doctor["sessions"][0]))[1]["entryId"]
+    remove = dict(base, action="remove", entryId=first)
+    review = payload(check, remove)[1]
+    assert payload(save, remove)[0] == 409
+    assert payload(save, dict(add, slot=doctor["sessions"][1]))[0] == 200
+    assert payload(save, dict(remove, removalVersion=review["removalVersion"]))[0] == 409
+    assert len(payload("/api/fixed-schedule")[1]["entries"]) == 2
+    current = payload(check, remove)[1]
+    confirm = dict(remove, removeScope="day", reviewedIds=[i["id"] for i in current["daySessions"]],
+                   removalVersion=current["removalVersion"])
+    assert payload(save, confirm)[0] == 200
+    assert not payload("/api/fixed-schedule")[1]["entries"]
+
+
 def test_fixed_schedule_suggestions_use_the_workflow_store_and_save_once(root_main, monkeypatch):
     from services import move_ai
 

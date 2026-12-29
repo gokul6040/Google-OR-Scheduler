@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 
 from database.models import CentreMeeting, Department, FixedScheduleEntry, Location, Patient, Therapist, TreatmentRequirement
 from services import move_ai
-from services.fixed_schedule import overview, save_change
+from services.fixed_schedule import check_change, overview, save_change
 from services.fixed_suggestions import accept, back_to_back, suggestions
 
 TODAY = date(2026, 12, 23)
@@ -117,7 +117,7 @@ def test_free_slots_respect_working_days_and_inactive_clinicians(clinic):
 def test_back_to_back_with_nobody_moving_comes_at_once(clinic):
     entry = clinic.add("N", "B", 0)
     found = clinic.suggest(entry)
-    assert not found["canPlan"] and found["together"]["families"] == []
+    assert found["canPlan"] and found["together"]["families"] == []
     clinic.accept(entry, found["together"])
     assert [(day, slot) for day, slot, _ in clinic.times("N")] == [(0, 0), (0, 1), (0, 2)]
 
@@ -141,11 +141,12 @@ def test_the_solver_moves_the_fewest_children_and_everything_is_saved_together(c
     entry = crowded(clinic)
     found = clinic.suggest(entry)
     assert found["together"] is None and found["canPlan"]
-    (option,) = clinic.plan(entry)["options"]
+    option = clinic.plan(entry)["options"][0]
     assert option["planner"] == "solver" and len(option["families"]) == 2
     result = clinic.accept(entry, option)
     assert result["moved"] == sorted(family["child"] for family in option["families"])
-    assert [(day, slot) for day, slot, _ in clinic.times("N")] == [(0, 0), (0, 1), (0, 2)]
+    assert [(day, slot) for day, slot, _ in clinic.times("N")] == [(0, 0), (0, 2), (0, 3)]
+    assert option["gapTime"] == "09:40"
     assert {doctor for _, _, doctor in clinic.times("N")} == set("BFG")
     assert all(i["level"] != "block" for i in overview(clinic.session, clinic.centre.id, START, today=TODAY)["issues"])
 
@@ -157,7 +158,7 @@ def test_another_childs_visit_is_never_broken_up(clinic):
     second = clinic.add("Q", "G", 2)
     entry = clinic.add("N", "B", 0)
     # Q can only go to 14:35 + 15:30, which is across a short break and still one visit.
-    (option,) = clinic.plan(entry)["options"]
+    option = clinic.plan(entry)["options"][0]
     assert len(option["families"]) == 1 and len(option["families"][0]["sessions"]) == 2
     split = {"adds": option["adds"], "moves": [m for m in option["moves"] if m["entryId"] != second]}
     with pytest.raises(ValueError, match="can no longer be saved"):
@@ -187,13 +188,16 @@ def idea(view_text, m="14:35", p="15:30"):
 
 def test_the_ai_plan_is_used_when_it_passes_and_names_are_never_sent(clinic):
     entry = crowded(clinic)
+    # The meeting rules out the shorter moves that use slot 3.
+    clinic.session.add(CentreMeeting(location_id=clinic.centre.id, weekday=0, slot_index=3))
+    clinic.session.commit()
     _, sent = first = ai({"plans": []})
     clinic.plan(entry, transport=first[0], settings=SETTINGS)
     assert "Child M" not in sent[0] and "Child N" not in sent[0] and "EIC/" not in sent[0] and "Extra" not in sent[0]
     good = idea(sent[0])
     transport, seen = ai({"role": "assistant", "content": None, "tool_calls": [
         {"id": "1", "type": "function", "function": {"name": "check_plan", "arguments": json.dumps(good["plans"][0])}}]}, good)
-    (option,) = clinic.plan(entry, transport=transport, settings=SETTINGS)["options"]
+    option = clinic.plan(entry, transport=transport, settings=SETTINGS)["options"][0]
     assert '\\"valid\\": true' in seen[1]
     assert option["planner"] == "ai" and option["reason"] == "Child N gets one visit."
     clinic.accept(entry, option)
@@ -205,7 +209,7 @@ def test_a_bad_or_failing_ai_plan_is_never_shown_and_the_solver_steps_in(clinic)
     first, sent = ai({"plans": []})
     clinic.plan(entry, transport=first, settings=SETTINGS)
     transport, seen = ai(idea(sent[0], m="10:35"))  # Doctor F already has a child at 10:35.
-    (option,) = clinic.plan(entry, transport=transport, settings=SETTINGS)["options"]
+    option = clinic.plan(entry, transport=transport, settings=SETTINGS)["options"][0]
     assert option["planner"] == "solver" and "None of those plans pass" in seen[1]
     assert "Child M" not in seen[1] and "Child N" not in seen[1] and "Extra" not in seen[1]
 
@@ -214,12 +218,46 @@ def test_a_bad_or_failing_ai_plan_is_never_shown_and_the_solver_steps_in(clinic)
     assert clinic.plan(entry, transport=broken, settings=SETTINGS)["options"][0]["planner"] == "solver"
 
 
+def test_future_booking_identity_is_hidden_in_all_ai_feedback(clinic):
+    entry = clinic.add("N", "B", 0)
+    moved = clinic.add("M", "F", 1)
+    clinic.add("P", "G", 2)
+    clinic.fill("F", [2], weekdays=[0])
+    clinic.add("Q", "F", 7, start="2027-01-04")
+    future_child = clinic.children["Q"]
+    sent = []
+
+    def transport(messages, _timeout):
+        sent.append(json.dumps(messages))
+        blocked = idea(sent[0])["plans"][0]
+        if len(sent) == 1:
+            reply = {"role": "assistant", "tool_calls": [{"id": "1", "type": "function", "function": {
+                "name": "check_plan", "arguments": json.dumps(blocked)}}]}
+        else:
+            reply = {"role": "assistant", "content": json.dumps({"plans": [blocked] if len(sent) == 2 else []})}
+        return {"choices": [{"message": reply}]}
+
+    option = clinic.plan(entry, transport=transport, settings=SETTINGS)["options"][0]
+    assert len(sent) == 3
+    assert all(future_child.name not in request and future_child.patient_code not in request for request in sent)
+    for request in sent[1:]:
+        assert "another child" in request and "14:35" in request
+    assert option["planner"] == "free" and option["gapTime"] and len(option["adds"]) == 2
+    assert {move["slot"] for move in option["moves"] if move["entryId"] == moved} != {7}
+
+    # Staff still see the conflicting child's name when revalidation rejects a selection.
+    with pytest.raises(ValueError, match=future_child.name):
+        clinic.accept(entry, {"adds": option["adds"], "moves": [
+            *[move for move in option["moves"] if move["entryId"] != moved], {"entryId": moved, "slot": 7}]})
+
+
 def test_nothing_is_saved_when_the_timetable_changed_or_an_idea_is_invalid(clinic):
     entry = crowded(clinic)
-    (option,) = clinic.plan(entry)["options"]
+    option = clinic.plan(entry)["options"][0]
     moved = next(m["entryId"] for m in option["moves"])
-    save_change(clinic.session, {"action": "remove", "locationId": clinic.centre.id, "startDate": START,
-                                 "entryId": moved}, actor="t", today=TODAY)
+    removal = clinic.body(moved, action="remove")
+    removal["removalVersion"] = check_change(clinic.session, removal, today=TODAY)["removalVersion"]
+    save_change(clinic.session, removal, actor="t", today=TODAY)
     clinic.session.commit()
     before = clinic.session.scalar(select(func.count(FixedScheduleEntry.id)))
     with pytest.raises(ValueError, match="changed"):
@@ -237,7 +275,7 @@ def test_moves_from_a_later_week_keep_the_earlier_weeks(clinic):
     entry = clinic.session.scalar(select(FixedScheduleEntry.id).where(
         FixedScheduleEntry.patient_id == clinic.children["N"].id))
     later = {"locationId": clinic.centre.id, "startDate": "2027-01-11", "entryId": entry}
-    (option,) = back_to_back(clinic.session, later, today=TODAY, settings=OFF)["options"]
+    option = back_to_back(clinic.session, later, today=TODAY, settings=OFF)["options"][0]
     accept(clinic.session, {**later, "adds": option["adds"], "moves": option["moves"]}, actor="t", today=TODAY)
     clinic.session.commit()
     moved = option["families"][0]["child"]
@@ -273,3 +311,151 @@ def test_a_moved_child_with_two_visits_never_waits_longer(clinic):
     clinic.session.rollback()
     assert all(first != move["entryId"] or move["slot"] != 9
                for option in clinic.plan(entry)["options"] for move in option["moves"])
+
+
+def draft(clinic):
+    return dict(action="add", locationId=clinic.centre.id, startDate=START, weekday=0, slot=0,
+                therapistId=clinic.doctors["B"].id, patientId=clinic.children["N"].id)
+
+
+def test_draft_crowded_real_ai(clinic):
+    import os
+    if os.getenv("REAL_AI_CHECK") != "1":
+        pytest.skip("Explicit real AI test only")
+    clinic.add("M", "F", 1)
+    clinic.add("P", "G", 2)
+    clinic.fill("G", [1], weekdays=[0])
+    clinic.fill("F", [2], weekdays=[0])
+    body = draft(clinic)
+    from services.fixed_suggestions import TOOLS
+
+    responses = []
+
+    def transport(messages, timeout):
+        reply = move_ai._call(move_ai.config(), messages, timeout, TOOLS)
+        responses.append(True)
+        return reply
+
+    result = back_to_back(clinic.session, body, today=TODAY, transport=transport)
+    assert responses and len(result["options"]) > 1
+    option = result["options"][0]
+    assert option["planner"] in {"ai", "solver"}
+    assert len(option["adds"]) == 3 and len(option["families"]) == 1
+    assert clinic.times("N") == []
+    saved = accept(clinic.session, {**body, **option}, actor="test", today=TODAY)
+    clinic.session.commit()
+    assert saved["added"] == 3 and len(clinic.times("N")) == 3
+
+
+@pytest.mark.parametrize("scope,remaining", [("single", 2), ("day", 1)])
+def test_remove_only_reviewed_weekday_from_effective_date(clinic, scope, remaining):
+    entry = clinic.add("N", "B", 0)
+    clinic.add("N", "F", 1)
+    clinic.add("N", "G", 2, weekday=1)
+    body = clinic.body(entry, action="remove", startDate="2027-01-04")
+    preview = check_change(clinic.session, body, today=TODAY)
+    ids = [i["id"] for i in preview["daySessions"]]
+    assert len(ids) == 2
+    save_change(clinic.session, dict(body, removeScope=scope, reviewedIds=ids,
+                                     removalVersion=preview["removalVersion"]), actor="t", today=TODAY)
+    clinic.session.commit()
+    assert len(clinic.times("N")) == 3
+    later = clinic.times("N", "2027-01-04")
+    assert len(later) == remaining and (1, 2, "G") in later and (0, 0, "B") not in later
+
+
+def test_remove_day_rejects_changed_group(clinic):
+    entry = clinic.add("N", "B", 0)
+    clinic.add("N", "F", 1)
+    with pytest.raises(ValueError, match="changed"):
+        save_change(clinic.session, clinic.body(entry, action="remove", removeScope="day", reviewedIds=[entry]),
+                    actor="t", today=TODAY)
+    assert len(clinic.times("N")) == 2
+
+
+def test_draft_checks_frequency_and_preserves_completed_therapies(clinic):
+    body = draft(clinic)
+    s = clinic.session
+    s.scalar(select(TreatmentRequirement).filter_by(patient_id=body["patientId"],
+             department_id=clinic.therapies["B"].id)).sessions_per_week = 3
+    s.commit()
+    for day, therapy in enumerate("BBFG", 1):
+        clinic.add("N", therapy, 0, weekday=day)
+    assert check_change(s, body, today=TODAY)["reviewPlan"]
+    assert [(n["therapy"], n["remaining"]) for n in suggestions(s, body, today=TODAY)["needs"]] == [("B", 1)]
+    option = back_to_back(s, body, today=TODAY, settings=OFF)["options"][0]
+    assert len(option["adds"]) == 1 and not option["moves"]
+    assert len(clinic.times("N")) == 4
+    accept(s, {**body, **option}, actor="t", today=TODAY)
+    s.commit()
+    assert len(clinic.times("N")) == 5
+
+
+@pytest.mark.parametrize("days,expected", [(range(5), 3), (range(6), 2)])
+def test_draft_finds_saturday_or_best_partial_when_every_slot_taken(clinic, days, expected):
+    clinic.fill("G", range(10), weekdays=days)
+    body = draft(clinic)
+    result = back_to_back(clinic.session, body, today=TODAY, settings=OFF)
+    option = result["options"][0]
+    assert len(option["adds"]) == expected and not option["moves"]
+    assert option["day"] == ("Saturday" if expected == 3 else "Monday")
+    assert result["note"]
+    if expected == 2:
+        assert option["leftOut"] == ["G"] and "2 of 3" in result["note"]
+        needs = suggestions(clinic.session, body, today=TODAY)["needs"]
+        assert "booked Monday to Saturday" in next(n for n in needs if n["therapy"] == "G")["noSlotReason"]
+    assert not clinic.times("N")
+    accept(clinic.session, {**body, **option}, actor="t", today=TODAY)
+    clinic.session.commit()
+    assert {day for day, _, _ in clinic.times("N")} == {5 if expected == 3 else 0}
+
+
+def test_saved_slot_can_still_offer_a_partial_visit(clinic):
+    clinic.fill("G", range(10), weekdays=[0])
+    entry = clinic.add("N", "B", 0)
+    option = clinic.plan(entry)["options"][0]
+    assert option["leftOut"] == ["G"]
+    assert len(option["adds"]) == 1 and not option["moves"]
+
+
+def test_new_visit_uses_solver_when_ai_has_no_answer(clinic):
+    clinic.fill("G", [1, 2], weekdays=[0])
+    clinic.fill("F", [1, 2], weekdays=[0])
+    body = draft(clinic)
+    option = back_to_back(clinic.session, body, today=TODAY, settings=OFF)["options"][0]
+    assert option["planner"] == "solver" and len(option["families"]) == 1
+    assert len(option["adds"]) == 3 and not clinic.times("N")
+
+
+def test_free_gap_ranks_before_moving_another_family(clinic):
+    clinic.fill("F", [1, 2], weekdays=[0])
+    entry = clinic.add("N", "B", 0)
+    options = clinic.plan(entry)["options"]
+    assert len(options) == 4
+    assert not options[0]["families"] and options[0]["gapTime"]
+    continuous = next(o for o in options if not o["gapTime"])
+    assert len(continuous["families"]) == 1
+    assert all(o["waitMinutes"] > 0 for o in options if o["gapTime"])
+    clinic.accept(entry, continuous)
+    assert [slot for _, slot, _ in clinic.times("N")] == [0, 1, 2]
+
+
+def test_valid_but_more_disruptive_ai_cannot_outrank_solver(clinic):
+    entry = crowded(clinic)
+    first, sent = ai({"plans": []})
+    clinic.plan(entry, transport=first, settings=SETTINGS)
+    transport, seen = ai(idea(sent[0]))
+    options = clinic.plan(entry, transport=transport, settings=SETTINGS)["options"]
+    assert len(seen) == 1 and options[0]["planner"] == "solver"
+    assert options[0]["shiftMinutes"] < 590
+    assert options[0]["gapTime"] == "09:40"
+
+
+def test_rank_deduplicates_reordered_placements_and_prefers_less_wait(clinic):
+    from services.fixed_suggestions import rank_options
+
+    options = clinic.plan(clinic.add("N", "B", 0))["options"]
+    gap = next(o for o in options if o["gapTime"])
+    continuous = options[0]
+    duplicate = dict(continuous, adds=continuous["adds"][::-1], families=[{}], shiftMinutes=40)
+    assert rank_options([gap, duplicate, continuous]) == [continuous, gap]

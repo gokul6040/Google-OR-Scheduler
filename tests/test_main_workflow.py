@@ -443,3 +443,16 @@ def test_push_switch_waits_for_parents_who_were_actually_messaged(main_operation
     with instance.flow.sessions.begin() as session:
         assert finalise_unanswered(instance.flow, session, DAY) == 0
     assert {a["status"] for a in instance.flow.state(DAY)["appointments"]} == {"PENDING_CONFIRMATION"}
+
+
+def test_clear_rescheduling_requires_auth_and_current_list(main_operations):
+    _, _, calls = main_operations
+    path = "/workflow/api/operations/rescheduling/clear"
+    code, data = request("/workflow/api/operations", token=KEY)
+    assert code == 200
+    body = {"version": json.loads(data)["reschedulingVersion"]}
+    assert request(path, body, token="wrong")[0] == 401
+    assert request(path, {"version": "stale"}, token=KEY)[0] == 409
+    code, response = request(path, body, token=KEY)
+    assert code == 200 and json.loads(response) == {"cleared": 0}
+    assert calls == []

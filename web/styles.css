@@ -876,6 +876,8 @@ tr[data-open-therapist] { cursor: pointer; }
 .fixed-form { display: grid; gap: 14px; }
 .fixed-form label { display: grid; gap: 6px; color: var(--ink-700); font-size: .78rem; font-weight: 700; }
 .fixed-form [hidden] { display: none; }
+.fixed-form [data-removal] label { display: flex; align-items: center; gap: 10px; min-height: 42px; cursor: pointer; }
+.fixed-form [data-removal] input { width: 18px; height: 18px; min-height: 0; padding: 0; }
 .fixed-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
 .fixed-problems { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .fixed-problems li { display: flex; gap: 8px; align-items: flex-start; padding: 9px 12px; border-radius: var(--radius-sm); color: var(--amber-700); background: var(--amber-100); font-size: .84rem; }

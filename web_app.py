@@ -13,6 +13,7 @@ from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1881,9 +1882,28 @@ def therapists_payload(start: date) -> dict[str, Any]:
     return {"therapists": rows, "weekStart": start.isoformat(), "centreShifts": centre_shifts}
 
 
+def _rescheduling_version(appointments) -> str:
+    """Identify the exact shared list reviewed by the person clearing it."""
+    values = sorted((a.id, a.status.value, a.updated_at.isoformat()) for a in appointments)
+    return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+
+def clear_rescheduling(version: str) -> dict[str, int]:
+    """Archive a reviewed list without modifying the underlying appointments."""
+    actor = (WORKSPACE_CONTEXT.get() or {}).get("admin_user", "scheduler_manager")
+    with SessionLocal() as session, session.begin():
+        items = list(session.scalars(select(Appointment).where(_pending_rescheduling())
+                                    .order_by(Appointment.id).with_for_update()))
+        if version != _rescheduling_version(items):
+            raise ApiError(HTTPStatus.CONFLICT, "The list changed. Review it before clearing again.")
+        for item in items:
+            session.add(AuditLog(action="rescheduling_archived", entity=f"appointment:{item.id}",
+                                 old_value=item.status.value, user=actor))
+        return {"cleared": len(items)}
+
+
 def operations_payload(today: date | None = None) -> dict[str, Any]:
     """Return absence history and appointments awaiting rescheduling."""
-    reference_date = today or date.today()
     with SessionLocal() as session:
         therapist_absences = list(session.execute(
             select(TherapistAbsence, Therapist.therapist_code, Therapist.name)
@@ -1897,14 +1917,9 @@ def operations_payload(today: date | None = None) -> dict[str, Any]:
             .order_by(PatientAbsence.date.desc(), PatientAbsence.id.desc())
             .limit(20)
         ))
+        # Show the same all-date list counted by the Operations badge.
         attention_rows = list(session.execute(
-            appointment_query(
-                reference_date - timedelta(days=30),
-                reference_date + timedelta(days=SCHEDULING_WEEK_DAYS),
-            )
-            .where(
-                _pending_rescheduling(),
-            )
+            appointment_query(date.min, date.max).where(_pending_rescheduling())
         ))
     absences = [{
         "kind": "Therapist",
@@ -1924,6 +1939,7 @@ def operations_payload(today: date | None = None) -> dict[str, Any]:
     absences.sort(key=lambda item: item["date"], reverse=True)
     return {
         "absences": absences[:20],
+        "reschedulingVersion": _rescheduling_version(row[0] for row in attention_rows),
         "needsRescheduling": [serialize_appointment(row) for row in attention_rows],
     }
 
@@ -1975,6 +1991,35 @@ def move_options_payload(body: dict[str, Any]) -> dict[str, Any]:
             previews.pop(key, None)
         previews[token] = {"kind": "move", "created": now, "dragged": dragged, "result": result}
     return {**result, "token": token, "autoOffer": staff_addition_auto_offer_for(appointment.date)}
+
+
+def fixed_move_payload(body: dict, *, save: bool) -> dict:
+    """Only a reviewed, unexpired weekly option may be applied."""
+    from services import fixed_move
+
+    previews = workspace_previews()
+    context = WORKSPACE_CONTEXT.get() or {}
+    try:
+        if not save:
+            request = {key: body.get(key) for key in ("locationId", "startDate", "entryId", "slot")}
+            with SessionLocal() as session:
+                result = fixed_move.preview(session, request, sessions=context.get("sessions"))
+            token = str(uuid4())
+            if result["options"]:
+                previews[token] = {"kind": "weekly_move", "created": datetime.now(timezone.utc),
+                                   "request": request, "result": result}
+            return {**result, "token": token}
+        token = str(body.get("token", ""))
+        item = previews.get(token)
+        if (not item or item.get("kind") != "weekly_move"
+                or datetime.now(timezone.utc) - item["created"] >= MOVE_OPTION_TTL):
+            raise ValueError("This preview expired. Please drag the visit again.")
+        with MEETING_WRITE_LOCK, SessionLocal() as session, session.begin():
+            count = fixed_move.apply(session, item["request"], item["result"], body.get("option"),
+                                     actor=context.get("admin_user", "scheduler_manager"))
+        return {"moved": count}
+    except ValueError as exc:
+        raise ApiError(HTTPStatus.CONFLICT, str(exc)) from exc
 
 
 def fixed_suggestions_payload(body: dict[str, Any], *, plan: bool) -> dict[str, Any]:
@@ -2460,6 +2505,9 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
                     report = initialize_source_database(session)
                 self.send_json(report)
                 return
+            if parsed.path == "/api/operations/rescheduling/clear":
+                self.send_json(clear_rescheduling(body.get("version")))
+                return
             if parsed.path == "/api/absences":
                 self.record_absence(body)
                 return
@@ -2524,6 +2572,9 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
                 return
             if parsed.path in ("/api/fixed-schedule/suggestions", "/api/fixed-schedule/together"):
                 self.send_json(fixed_suggestions_payload(body, plan=parsed.path.endswith("/together")))
+                return
+            if parsed.path in ("/api/fixed-schedule/rearrange", "/api/fixed-schedule/apply-move"):
+                self.send_json(fixed_move_payload(body, save=parsed.path.endswith("/apply-move")))
                 return
             if parsed.path == "/api/fixed-schedule/switch":
                 self.switch_fixed_schedule(body)

@@ -2034,7 +2034,6 @@ function renderHolidaysView(data) {
       <section class="panel" aria-labelledby="addHolidayTitle">
         <div class="panel-header"><h2 id="addHolidayTitle">Add a holiday</h2></div>
         <form class="panel-body meeting-form" id="holidayForm">
-          <p>Automatic scheduling skips holidays. With WhatsApp and Fixed Schedule messaging enabled, affected families get one cancellation notice per number from 11 AM the day before. If messaging is off, notify them directly.</p>
           <div class="meeting-field"><label for="holidayDate">Date</label><input type="date" id="holidayDate" min="${isoDate(addDays(today, 1))}" value="${holidayView.day}" required></div>
           <div class="meeting-field"><label for="holidayName">Name</label><input type="text" id="holidayName" maxlength="80" placeholder="For example, Republic Day" required></div>
           <div class="meeting-field"><label for="holidayCentre">Centre</label><select id="holidayCentre"><option value="">All centres</option>${data.locations.map((item) => `<option value="${item.id}">${escapeHtml(item.name)}</option>`).join("")}</select></div>
@@ -2395,12 +2394,36 @@ function bindShiftEditor(root, data) {
 }
 
 function renderReleasedAppointments(operations) {
-  return `<section class="panel" id="operationsRescheduling"><div class="panel-header"><div><h2>Needs rescheduling</h2><p>Appointments released by an absence or disruption.</p></div><span class="soft-pill">${operations.needsRescheduling.length}</span></div>
-            ${operations.needsRescheduling.length ? `<div>${operations.needsRescheduling.map((item) => `<button class="agenda-row" data-operation-appointment="${item.id}"><span class="agenda-time">${escapeHtml(item.time.split("–")[0])}</span><span class="agenda-person"><strong>${escapeHtml(item.patientName)}</strong><small>${escapeHtml(item.patientCode)} · ${escapeHtml(item.therapy)}</small></span><span class="agenda-clinician"><strong>${escapeHtml(item.therapistName)}</strong><small>${formatDate(parseLocalDate(item.date), { day: "numeric", month: "short" })}</small></span><span class="soft-pill">${escapeHtml(item.location)}</span><span class="status-pill status-needs_rescheduling">Needs rescheduling</span>${icon("chevron-right")}</button>`).join("")}</div>` : `<div class="panel-empty">${icon("check")}<strong>No released appointments</strong><span>The schedule has no appointments waiting for repair.</span></div>`}
+  return `<section class="panel" id="operationsRescheduling"><div class="panel-header"><div><h2>Needs rescheduling</h2><p>Appointments released by an absence or disruption.</p></div>
+    <div class="heading-actions"><span class="soft-pill">${operations.needsRescheduling.length}</span>
+    ${operations.needsRescheduling.length ? '<button type="button" class="secondary-button" data-clear-rescheduling>Clear all</button>' : ""}</div></div>
+            ${operations.needsRescheduling.length ? `<div>${operations.needsRescheduling.map((item) => `<button class="agenda-row" data-operation-appointment="${item.id}"><span class="agenda-time">${escapeHtml(item.time.split("–")[0])}</span><span class="agenda-person"><strong>${escapeHtml(item.patientName)}</strong><small>${escapeHtml(item.patientCode)} · ${escapeHtml(item.therapy)}</small></span><span class="agenda-clinician"><strong>${escapeHtml(item.therapistName)}</strong><small>${formatDate(parseLocalDate(item.date), { day: "numeric", month: "short" })}</small></span><span class="soft-pill">${escapeHtml(item.location)}</span><span class="status-pill status-needs_rescheduling">Needs rescheduling</span>${icon("chevron-right")}</button>`).join("")}</div>` : `<div class="panel-empty">${icon("check")}<strong>No appointments need rescheduling</strong></div>`}
           </section>`;
 }
 
 function bindReleasedAppointments(root, operations) {
+    const clear = $("[data-clear-rescheduling]", root);
+    clear?.addEventListener("click", async () => {
+      const n = operations.needsRescheduling.length;
+      const confirmed = await confirmAffectedBookings({
+        details: {title: "Clear " + n + (n === 1 ? " entry?" : " entries?"), confirmLabel: "Clear all"},
+        message: "This clears the list for everyone across all centres and dates. Appointments and their history stay unchanged."
+      });
+      if (!confirmed || !clear.isConnected) return;
+      clear.disabled = true;
+      try {
+        await api("/api/operations/rescheduling/clear", {
+          method: "POST", body: JSON.stringify({version: operations.reschedulingVersion})
+        });
+        toast("Rescheduling list cleared", "Appointments are unchanged.");
+      } catch (error) {
+        toast("List not cleared", error.message);
+      } finally {
+        clear.disabled = false;
+        try { await refreshRescheduling(); }
+        catch (error) { toast("Could not refresh the list", error.message); }
+      }
+    });
     $$('[data-operation-appointment]', root).forEach((button) => button.addEventListener("click", async () => {
       const item = operations.needsRescheduling.find((appointment) => String(appointment.id) === button.dataset.operationAppointment);
       if (!item) return;
@@ -2703,12 +2726,11 @@ function bindSavePreview() {
   });
 }
 
-async function refreshAfterWhatsapp(appointmentId = null) {
+async function refreshRescheduling() {
   state.overview = await api("/api/overview");
   const badge = $("#attentionBadge");
   badge.textContent = state.overview.needsAttention;
   badge.hidden = !state.overview.needsAttention;
-  await loadSchedule();
   if (state.activeView === "operations" && $("#operationsRescheduling")) {
     const operations = await api("/api/operations");
     $("#operationsRescheduling").outerHTML = renderReleasedAppointments(operations);
@@ -2716,6 +2738,11 @@ async function refreshAfterWhatsapp(appointmentId = null) {
     const count = $("[data-rescheduling-count]");
     if(count) count.textContent = operations.needsRescheduling.length;
   }
+}
+
+async function refreshAfterWhatsapp(appointmentId = null) {
+  await refreshRescheduling();
+  await loadSchedule();
   if (appointmentId && $("#appointmentDrawer")?.classList.contains("open")) {
     const updated = state.schedule.appointments.find(a => a.id === appointmentId);
     if (updated && !["NEEDS_RESCHEDULING", "CANCELLED_PATIENT", "CANCELLED_OTHER"].includes(updated.status)) {

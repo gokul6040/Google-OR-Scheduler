@@ -83,9 +83,11 @@
         <label class="fixed-start">Timetable from<input type="date" id="fixedStart" value="${data.startDate}" min="${data.earliestStart}"></label>
       </div>
       <section id="fixedTimetable" role="tabpanel" aria-labelledby="fixedTimetableTab">
-      <div class="fixed-note"><div><strong>Daily use: ${data.inUse ? "On" : "Off"}</strong><span>${data.inUse
-        ? (data.inUseFrom ? "Effective from " + data.inUseFrom + ". " : "") + "At 2 AM, the next day’s visits are copied from this timetable. For a change to one day only, use the Schedule calendar."
-        : "The planner creates daily visits. This timetable won’t create visits or messages until you turn it on."}</span><span>Changes here repeat every week.</span></div>
+      <div class="fixed-note"><div><strong>${data.inUse
+        ? (data.inUseFrom ? "Weekly schedule from " + shortDate(data.inUseFrom) : "Weekly schedule is on")
+        : "Weekly schedule is off"}</strong><span>${data.inUse
+        ? "Changes here repeat every week. For a one-day change, use the Schedule calendar."
+        : "The planner schedules visits. Turn this on to use this weekly timetable instead."}</span></div>
         <button type="button" class="${data.inUse ? "secondary-button" : "primary-button"}" id="fixedSwitch">Turn ${data.inUse ? "off" : "on"}</button></div>
       <div class="schedule-toolbar">
         <div class="perspective-switcher fixed-days" role="group" aria-label="Choose day">${data.days.map((day) =>
@@ -216,7 +218,7 @@
         if (event.key === "Enter" || event.key === " ") { event.preventDefault(); add(); }
       });
     });
-    // A card can be dropped on any clinician's session; a taken one says who is there.
+    // Drop picks the start time. Manual Move still supports a change of clinician.
     $$(".doctor-cell", surface).forEach((cell) => {
       const inner = $("[data-fixed-entry]", cell);
       if (!inner && !cell.dataset.fixedSlot) return;
@@ -234,7 +236,9 @@
         dragging = null;
         const there = inner && entryById(inner.dataset.fixedEntry);
         if (!entry || there?.id === entry.id) return;
-        openEditor("move", entry, there ? { weekday: view.day, slot: there.slot, therapistId: there.therapistId } : target(cell));
+        const destination = there || target(cell);
+        if (destination.slot === entry.slot) openEditor("move", entry, destination);
+        else rearrange(entry, destination.slot);
       });
     });
   }
@@ -340,12 +344,81 @@
     return problems.map((problem) => `<li class="${problem.level === "block" ? "is-blocked" : ""}">${icon("alert")}<span>${escapeHtml(problem.message)}</span></li>`).join("");
   }
 
+  function rearrange(entry, targetSlot) {
+    const { dialog, body } = dialogShell("Move weekly visit");
+    dialog.classList.add("fixed-suggestions");
+    const data = view.data;
+    const day = data.days.find(d => d.weekday === entry.weekday);
+    const request = { locationId: data.locationId, startDate: data.startDate, entryId: entry.id };
+    const post = (path, value) => api(`/api/fixed-schedule/${path}`, { method: "POST", body: JSON.stringify(value) });
+    const close = '<button type="button" class="secondary-button" data-cancel>Cancel</button>';
+    const bindCancel = () => $("[data-cancel]", body).onclick = () => dialog.close();
+    const time = value => escapeHtml(formatClock(value));
+    const name = escapeHtml(entry.patientName);
+    const repeat = `Every ${escapeHtml(day.name)} from ${escapeHtml(shortDate(day.date))}`;
+    body.innerHTML = `<p><strong>${name}</strong> · ${repeat}</p>
+      <label>New start time<select data-new-start>${data.sessions.map(s =>
+        `<option value="${s.id}" ${s.id === targetSlot ? "selected" : ""}>${time(s.start)}</option>`).join("")}</select></label>
+      <p class="move-note">The whole back-to-back visit will move. Therapists stay the same. Review all changes before saving.</p>
+      <div class="move-actions">${close}<button type="button" class="primary-button" data-plan>Find options</button></div>`;
+    bindCancel();
+    $("[data-plan]", body).onclick = async () => {
+      request.slot = Number($("[data-new-start]", body).value);
+      body.innerHTML = '<div class="loading-state" role="status"><span class="spinner"></span>Checking weekly times and other visits…</div>';
+      let result;
+      try {
+        result = await post("rearrange", request);
+      } catch (error) {
+        body.innerHTML = `<p class="move-error" role="alert">${escapeHtml(error.message)}</p><div class="move-actions">${close}</div>`;
+        bindCancel();
+        return;
+      }
+      if (!dialog.open) return;
+      const options = result.options.map((option, i) => {
+        const families = option.families.map(family => `<div class="move-family">
+          <strong>${escapeHtml(family.child)}</strong> <small>${escapeHtml(family.code)}</small>
+          <ul>${family.sessions.map(s => `<li>${escapeHtml(s.therapy)} · ${escapeHtml(s.therapist)} · <s>${time(s.from)}</s> → <strong>${time(s.to)}</strong></li>`).join("")}</ul></div>`).join("");
+        const others = option.families.length - 1;
+        return `<div class="fixed-option">
+          <p><strong>${time(option.start)} · ${option.exact ? "Requested time" : "Alternative"}</strong>
+          ${option.planner === "ai" ? '<span class="move-tag">Suggested by AI</span>' : ""}</p>
+          <p>${others ? `${others} other ${others === 1 ? "child moves" : "children move"}. Please notify the affected families.` : "No other children move."}</p>
+          ${families}<button class="primary-button" type="button" data-apply-week="${i}">Apply weekly change</button></div>`;
+      }).join("");
+      body.innerHTML = `<p><strong>${name}</strong> · ${time(result.original)} → ${time(result.requested)} requested</p>
+        <p>${repeat}. Existing calendar appointments stay unchanged.</p>
+        ${!result.options.length ? '<p class="move-note">No suitable move was found. Try another start time.</p>' :
+          !result.options[0].exact ? '<p class="move-note">The requested time could not be arranged. Here are other available times.</p>' : ""}
+        ${options}<p class="move-error" data-error role="alert" hidden></p><div class="move-actions">${close}</div>`;
+      bindCancel();
+      $$("[data-apply-week]", body).forEach(button => button.onclick = async () => {
+        $$("button", dialog).forEach(b => b.disabled = true);
+        dialog.oncancel = e => e.preventDefault();
+        try {
+          const saved = await post("apply-move", {token: result.token, option: Number(button.dataset.applyWeek)});
+          dialog.close();
+          toast("Weekly schedule updated", `${saved.moved} session${saved.moved === 1 ? "" : "s"} moved. ${repeat}.`);
+          await load();
+        } catch (error) {
+          dialog.oncancel = null;
+          $$("button", dialog).forEach(b => b.disabled = false);
+          const message = $("[data-error]", body);
+          message.textContent = error.message;
+          message.hidden = false;
+        }
+      });
+    };
+  }
+
+
   function openEntry(entry) {
     const { dialog, body } = dialogShell(entry.patientName);
     body.innerHTML = `<p>${escapeHtml(entry.therapy)} with <strong>${escapeHtml(entry.therapist)}</strong><br>Every ${escapeHtml(dayName(entry.weekday))} at ${escapeHtml(formatClock(entry.time))}, from ${escapeHtml(shortDate(entry.startDate))}${entry.endDate ? ` until ${escapeHtml(shortDate(entry.endDate))}` : ""}</p>
       ${entry.problems.length ? `<ul class="fixed-problems">${problemList(entry.problems)}</ul>` : ""}
+      <button type="button" class="secondary-button fixed-suggest" data-rearrange>Move weekly visit</button>
       <button type="button" class="secondary-button fixed-suggest" data-suggest>${icon("sparkles")}Suggest slots for other therapies</button>
-      <div class="move-actions"><button type="button" class="secondary-button" data-act="remove">Remove</button><button type="button" class="secondary-button" data-act="replace">Replace child</button><button type="button" class="primary-button" data-act="move">Move</button></div>`;
+      <div class="move-actions"><button type="button" class="secondary-button" data-act="remove">Remove</button><button type="button" class="secondary-button" data-act="replace">Replace child</button><button type="button" class="primary-button" data-act="move">Move one session</button></div>`;
+    $("[data-rearrange]", body).onclick = () => { dialog.close(); rearrange(entry, entry.slot); };
     $("[data-suggest]", body).addEventListener("click", () => { dialog.close(); openSuggestions(entry.id); });
     $$("[data-act]", body).forEach((button) => button.addEventListener("click", () => {
       dialog.close();
@@ -369,6 +442,7 @@
         <label>Clinician<select name="therapistId">${optionList(doctors, target.therapistId)}</select></label></div>`
       : `<p>${place}</p>`}
       ${picksChild ? `<label class="fixed-child">Child<select id="fixedChild" aria-label="Child"><option value=""></option>${optionList(data.patients.map((item) => ({ id: item.id, name: `${item.name} · ${item.code}` })), "")}</select></label>` : ""}
+      <div data-removal hidden></div>
       <label data-therapy hidden>Therapy<select name="departmentId"></select></label>
       <p class="move-note" data-when aria-live="polite"></p>
       <ul class="fixed-problems" data-problems aria-live="polite"></ul>
@@ -382,10 +456,18 @@
     const errorNote = $("[data-error]", form);
     let turn = 0;
     let chosenTherapy = null;
+    let reviewPlan = false;
+    let reviewedIds = [];
+    let removalVersion = null;
 
     const request = () => {
       const change = { action, locationId: data.locationId, startDate: data.startDate };
       if (entry) change.entryId = entry.id;
+      if (removalVersion) change.removalVersion = removalVersion;
+      if (reviewedIds.length) {
+        change.removeScope = form.elements.scope.value;
+        change.reviewedIds = reviewedIds;
+      }
       if (action === "add") Object.assign(change, { weekday: target.weekday, slot: target.slot, therapistId: target.therapistId });
       if (action === "move") ["weekday", "slot", "therapistId"].forEach((name) => { change[name] = Number($(`[name="${name}"]`, form).value); });
       if (picksChild) change.patientId = Number(child.value);
@@ -409,7 +491,29 @@
         $("[data-therapy]", form).hidden = result.therapies.length < 2;
         therapy.innerHTML = optionList(result.therapies, result.therapies.find((item) => item.selected)?.id);
         submit.textContent = action === "remove" ? "Remove" : result.problems.length && !result.blocked ? "Save with warning" : "Save";
-        submit.disabled = result.blocked;
+        reviewPlan = Boolean(result.reviewPlan);
+        if (reviewPlan) submit.textContent = "Review suggestions";
+        if (action === "remove") {
+          removalVersion = result.removalVersion;
+          const from = result.from;
+          $("p", form).textContent = `${from.child} · ${from.therapy} · ${day} at ${from.time} with ${from.therapist}`;
+        }
+        if (result.daySessions?.length > 1) {
+          const panel = $("[data-removal]", form);
+          const sessions = result.daySessions;
+          reviewedIds = sessions.map((item) => item.id);
+          panel.hidden = false;
+          $("[data-when]", form).textContent = `From ${shortDate(result.firstDate)}. Earlier weeks and other weekdays stay unchanged.`;
+          panel.innerHTML = `<p>${escapeHtml(result.from.child)} has ${sessions.length} sessions on ${escapeHtml(day)}. Which should be removed?</p>
+            <ul>${sessions.map((item) => `<li>${escapeHtml(item.time)} · ${escapeHtml(item.therapy)} · ${escapeHtml(item.therapist)}</li>`).join("")}</ul>
+            <label><input required type="radio" name="scope" value="single"> This session only (${escapeHtml(result.from.time)})</label>
+            <label><input required type="radio" name="scope" value="day"> All ${sessions.length} sessions on ${escapeHtml(day)}</label>`;
+          panel.onchange = () => {
+            submit.disabled = false;
+            submit.textContent = form.elements.scope.value === "day" ? `Remove all ${sessions.length} sessions` : "Remove this session";
+          };
+        }
+        submit.disabled = result.blocked || reviewedIds.length > 0;
       } catch (error) {
         if (mine !== turn) return;
         $("[data-when]", form).textContent = "";
@@ -426,18 +530,33 @@
       if (submit.disabled) return;
       submit.disabled = true;
       const change = request();
+      if (action === "remove") {
+        $$("[name=scope]", form).forEach((input) => { input.disabled = true; });
+      }
+      if (reviewPlan) {
+        submit.disabled = false;
+        openSuggestions(null, { editor: dialog, draft: { ...change, departmentId: Number(therapy.value) } });
+        return;
+      }
       try {
         const saved = await api("/api/fixed-schedule/change", { method: "POST", body: JSON.stringify(change) });
         dialog.close();
         const done = { add: "Added", move: "Moved", replace: "Replaced", remove: "Removed" }[action];
         const spot = saved.to || saved.from;
-        toast(done, `${spot.child} · ${spot.day} ${spot.time}, from ${shortDate(saved.firstDate)}`);
+        toast(done, saved.removed > 1 ? `${spot.child} · ${saved.removed} sessions on ${spot.day}, from ${shortDate(saved.firstDate)}` : `${spot.child} · ${spot.day} ${spot.time}, from ${shortDate(saved.firstDate)}`);
         if (saved.to) view.day = saved.to.weekday;
         await load();
         // Offer places for the child's other therapies straight away (free slots, back to back).
         if (action === "add" || action === "replace") openSuggestions(saved.entryId, { afterAdd: true });
       } catch (error) {
         showError(error.message);
+        if (action === "remove") {
+          const refresh = $("[data-no]", form);
+          refresh.textContent = "Refresh timetable and review";
+          refresh.addEventListener("click", load, { once: true });
+          submit.hidden = true;
+          return;
+        }
         submit.disabled = false;
       }
     });
@@ -450,8 +569,8 @@
   }
 
   // ------------------------------------------------------------------ suggestions
-  async function openSuggestions(entryId, { afterAdd = false } = {}) {
-    const change = { locationId: view.data.locationId, startDate: view.data.startDate, entryId };
+  async function openSuggestions(entryId, { afterAdd = false, draft = null, editor = null } = {}) {
+    const change = draft || { locationId: view.data.locationId, startDate: view.data.startDate, entryId };
     const post = (path, extra = {}) => api(`/api/fixed-schedule/${path}`, { method: "POST", body: JSON.stringify({ ...change, ...extra }) });
     const { dialog, body } = dialogShell("Suggested slots");
     dialog.classList.add("fixed-suggestions");
@@ -474,9 +593,10 @@
       bindClose();
       return;
     }
-    const names = found.needs.map((need) => need.therapy);
-    body.innerHTML = `<p><strong>${escapeHtml(found.child)}</strong> also needs ${escapeHtml(names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0])}.</p>
-      <section aria-labelledby="fixedTogether"><h4 id="fixedTogether">Back to back on ${escapeHtml(found.day)}</h4><div data-together aria-live="polite"></div></section>
+    const names = found.needs.map((need) => need.remaining > 1 ? `${need.therapy} (×${need.remaining})` : need.therapy);
+    body.innerHTML = `<p><strong>${escapeHtml(found.child)}</strong> ${draft ? "needs" : "also needs"} ${escapeHtml(names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0])}.</p>
+      ${draft ? '<p class="move-note">Nothing has been saved. Choose a suggested visit or select individual times below.</p>' : ""}
+      <section aria-labelledby="fixedTogether"><h4 id="fixedTogether">${draft ? "Suggested visit · " + escapeHtml(found.day) + " first" : "Visit options for " + escapeHtml(found.day)}</h4><div data-together aria-live="polite"></div></section>
       <section aria-labelledby="fixedFree"><h4 id="fixedFree">Free slots, nobody else moves</h4>${found.needs.some((need) => need.slots.some((slot) => slot.besideVisit)) ? `<p class="move-note">Green times are directly beside the ${escapeHtml(found.day)} visit.</p>` : ""}${found.needs.map(needBlock).join("")}
         <button type="button" class="primary-button" data-save-free disabled>Save chosen slots</button></section>
       <p class="move-error" data-error role="alert" hidden></p>${close(afterAdd ? "Do this later" : "Close")}`;
@@ -493,6 +613,8 @@
       try {
         const saved = await post("accept", { adds, moves });
         dialog.close();
+        editor?.close();
+        view.day = saved.weekday;
         toast("Saved", `${saved.child}: ${saved.added} more session${saved.added === 1 ? "" : "s"} every week.${saved.moved.length ? ` Tell the famil${saved.moved.length === 1 ? "y" : "ies"} of ${saved.moved.join(", ")} about the new time.` : ""}`);
         await load();
       } catch (error) {
@@ -505,7 +627,7 @@
       }
     };
     const showTogether = (options, note) => {
-      together.innerHTML = options.length ? options.map(togetherCard).join("") : `<p class="move-note">${escapeHtml(note)}</p>`;
+      together.innerHTML = (note ? `<p class="move-note">${escapeHtml(note)}</p>` : "") + options.map(togetherCard).join("");
       $$("[data-use]", together).forEach((button) => {
         button.disabled = saving;
         button.addEventListener("click", () => {
@@ -537,11 +659,11 @@
       return { departmentId, therapistId, weekday, slot: time };
     })));
 
-    if (found.together || !found.canPlan) {
+    if (!found.canPlan) {
       showTogether(found.together ? [found.together] : [], found.note);
       return;
     }
-    together.innerHTML = '<div class="fixed-thinking"><span class="spinner"></span>Other children would need to move. Looking for the smallest change… You can use a free slot below without waiting.</div>';
+    together.innerHTML = '<div class="fixed-thinking"><span class="spinner"></span>Comparing visits with up to one empty session… You can use a free slot below without waiting.</div>';
     try {
       const planned = await post("together");
       if (dialog.open) showTogether(planned.options, planned.note);
@@ -557,7 +679,7 @@
       `<button type="button" data-pick="${index}:${at}" data-day="${slot.weekday}" aria-pressed="false" class="${slot.besideVisit ? "is-beside" : ""}" title="${escapeHtml(slot.therapist)}${slot.besideVisit ? " · directly beside this visit" : ""}" aria-label="${escapeHtml(`${need.therapy}, ${day} ${formatClock(slot.time)}, ${slot.therapist}`)}">${escapeHtml(formatClock(slot.time))}${several ? ` · ${escapeHtml(slot.therapist)}` : ""}</button>`).join("")}</div></div>`).join("");
     const away = need.unavailable.length ? `${need.unavailable.join(", ")} has no sessions at this centre.` : "";
     return `<div class="fixed-need" data-need="${need.remaining}"><p><strong>${escapeHtml(need.therapy)}</strong> with ${escapeHtml(need.therapists.join(" or "))} · ${need.remaining} more a week</p>
-      ${rows || `<p class="move-note">No free slot. ${escapeHtml(away || "Every session is taken.")}</p>`}</div>`;
+      ${rows || `<p class="move-note">No free slot. ${escapeHtml(need.noSlotReason || away)}</p>`}</div>`;
   }
 
   function togetherCard(option, index) {
@@ -565,12 +687,16 @@
     const moves = option.families.map((family) => `<div class="move-family"><strong>${escapeHtml(family.child)}</strong> <small>${escapeHtml(family.code)}</small><ul>${family.sessions.map((item) =>
       `<li>${escapeHtml(item.therapy)} · ${escapeHtml(item.therapist)} · <s>${escapeHtml(formatClock(item.from))}</s> → <strong>${escapeHtml(formatClock(item.to))}</strong></li>`).join("")}</ul></div>`).join("");
     const count = option.families.length;
-    return `<div class="fixed-option"><p><strong>${count ? `${count} other ${count === 1 ? "child moves" : "children move"}` : "Nobody else moves"}</strong>${option.planner === "ai" ? ' <span class="move-tag">Suggested by AI</span>' : ""}</p>
+    const timing = option.gapTime
+      ? `One empty session at ${formatClock(option.gapTime)} · ${option.waitMinutes} min between therapies`
+      : option.visit.length === 1 ? "Single session" : "Back-to-back sessions";
+    return `<div class="fixed-option"><p><strong>${index === 0 ? "Recommended" : "Option " + (index + 1)} · ${escapeHtml(option.day)} · ${count ? `${count} other ${count === 1 ? "child moves" : "children move"}` : "Nobody else moves"}</strong>${option.planner === "ai" ? ' <span class="move-tag">Suggested by AI</span>' : ""}</p>
+      <p class="move-note">${escapeHtml(timing)}${count ? ` · ${option.shiftMinutes} min shifted across ${option.moves.length} session${option.moves.length === 1 ? "" : "s"}` : ""}</p>
       <ol>${visit}</ol>${moves}
       ${option.planner === "ai" && option.reason ? `<p class="move-note">${escapeHtml(option.reason)}</p>` : ""}
       ${option.leftOut.length ? `<p class="move-note">Not included on this day: ${escapeHtml(option.leftOut.join(", "))}.</p>` : ""}
       ${count ? `<p class="move-warning">The new time${count === 1 ? "" : "s"} repeat${count === 1 ? "s" : ""} every week. Tell ${count === 1 ? "this family" : "these families"}.</p>` : ""}
-      <button type="button" class="primary-button" data-use="${index}">Use this</button></div>`;
+      <button type="button" class="primary-button" data-use="${index}">Save option ${index + 1}</button></div>`;
   }
 
   window.fixedSchedule = { load };

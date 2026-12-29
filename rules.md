@@ -99,19 +99,41 @@ repeats every week. Each centre fills its own. Staff change it in a **Fixed Sche
     refused when all are empty. Off hands the centre back to the planner. Every centre starts Off.
   A staged rollout can set the first visit date explicitly. Before that date the regular planner
   still covers that centre. Switching off clears this date. Tested in tests/test_fixed_copy.py.
+- **Implemented — weekday removal and new booking review (28 Dec 2026).** If a child has several
+  active sessions at the centre on that weekday, staff choose one or all. Both removal choices require a fresh review of the selected
+  session and that child's active sessions at the centre on that weekday. A change to the selected
+  session, dates, clinician, therapy or group invalidates the confirmation even if a row ID is reused.
+  Refresh and review again before removing. Unrelated bookings do not invalidate the review. Earlier weeks, other weekdays and other centres stay intact.
+  Each removal is audited. A single session keeps the original confirmation.
+  - For a new in-plan slot, show the outstanding weekly counts before saving. Count existing
+    fixed sessions against each therapy target. Offer one of each missing therapy per visit,
+    with individual free times for additional weekly occurrences on other days.
+  - Compare AI and OR-Tools suggestions at the selected slot first. If the full
+    visit cannot be found, search Monday through Saturday for a complete visit before reducing
+    the group size. Prefer free alternatives, then bounded solver moves. Show the day, omitted
+    therapies and changes before saving. A different day replaces the unsaved selection.
+  - Manual exceptions keep the existing warning and save process. Tests in tests/test_fixed_suggestions.py.
 - **Implemented — suggestions after adding a child (decided 23 Dec 2026: free slots and back to back
   "should be together").** Once a child is added or replaces another, one window shows places for the
   therapies in their plan that still need weekly sessions. It also opens from any child's slot.
   - *Free slots:* every session where the plan's own clinician and the child are both free, within
     shift and working days and outside meetings. Nobody else moves. Staff may pick several, but a
     therapy is never suggested twice on one day.
-  - *Back to back:* one session of each other therapy directly beside this slot on the same day. If
-    nobody has to move it shows at once. Otherwise the AI planner looks for the smallest change, and
-    the solver steps in when the AI is off, busy, over its limit, slow or finds nothing valid. At
-    most four other children move, only within that day, with the same clinicians, and their visit is
-    never broken up. A child with two separate visits that day never gets a longer day. If not every therapy can fit that day, the window says which are left out.
-  - The AI sees children only as C1, C2 and never changes anything. It uses the `MOVE_AI_*` settings
-    and the same daily limit as calendar moves.
+  - *Ranked visits (28 Dec 2026).* For the child being scheduled, allow at most one empty
+    session across the entire suggested visit, without crossing lunch. Keep the selected session.
+    Compare validated AI and OR-Tools suggestions for the full requested visit even when one
+    planner succeeds. If AI is unavailable the solver still runs. Show up to four distinct
+    child timetables, keeping the least disruptive version of each. Rank by fewest other families
+    moved, then least total minutes shifted across all their sessions, then least waiting due
+    to a gap. A free visit with a gap beats moving another family for a continuous visit.
+    Show the empty time, elapsed wait, every proposed move and any missing therapies before save.
+    At most four other children move, only within the same day with the same clinicians.
+    Keep other visits together and never lengthen a split day. Individual free-slot selection,
+    daily copying and the separate whole-visit move tool keep their existing rules.
+    Covered in tests/test_fixed_draft_matrix.py and tests/test_fixed_suggestions.py.
+  - AI requests and validation replies use labels such as C1 and C2 for children in the preview.
+    Conflicts with children outside the preview, including future bookings, say "another child".
+    The AI uses the `MOVE_AI_*` settings and the same daily limit as calendar moves. Staff approve every change.
   - Every idea is checked again when staff accept it, then saved completely or not at all. Moves
     repeat every week, so the window names the families to tell.
 - **Agreed, not implemented yet:** loading Calicut's timetable.
@@ -2430,3 +2452,27 @@ and the opt-in `tests/test_zoho_http_reliability.py` Postman HTTP checks.
   parameters. Hold a full notice if another child on that number still has a booking.
 - Respect the school switch, opt-outs, contact restrictions, patient absence and holiday closures.
   A centre holiday uses the separate holiday workflow. No outbound messages while WhatsApp is off.
+
+### Clearing the rescheduling list
+
+Operations shows the same pending entries across all dates and centres as its badge.
+Clear all requires confirmation of the shared list and its count. If the list has changed,
+staff must review it again. Clearing records who archived each entry and preserves the
+appointment, its status and history. New or subsequently changed qualifying appointments
+appear again. Clearing does not reschedule visits, contact families or change exports.
+
+### Moving a recurring visit in Fixed Schedule
+
+- Drag a weekly appointment to another time column or choose Move weekly visit. The selected
+  time is the start of the whole back-to-back visit, even when dragging its second session.
+  The drop row does not change clinicians. Move one session remains available for manual edits.
+- Preview the same weekday at the chosen centre, starting with its first occurrence on or after
+  the selected start date. The Azure planner receives coded child, clinician and visit labels.
+  It may propose chains and swaps, keeping each visit together in order with the same clinicians.
+  Prefer the requested start, then the nearest alternatives, with fewer affected families and
+  smaller shifts preferred. Direct free times can also be checked locally.
+- Check recurring conflicts, including future bookings, shift times, work days, breaks, meetings
+  and waiting time. Only moves needed for the requested visit and its chain are allowed.
+- Apply weekly change saves the reviewed option atomically after checking it again. A changed
+  timetable or expired preview (15 minutes) requires another preview. Earlier weeks, existing
+  calendar appointments and messaging are unchanged. Staff notify affected families separately.

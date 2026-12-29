@@ -25,6 +25,7 @@ POST_ROUTES = (
     r"/api/zoho/import",
     r"/api/zoho/export/(preview|prepare|ack|failures|finish|push)",
     r"/api/absences",
+    r"/api/operations/rescheduling/clear",
     r"/api/patients/export",
     r"/api/schedule/export",
     r"/api/patients/\d+/preferences",
@@ -41,7 +42,7 @@ POST_ROUTES = (
     r"/api/meetings(?:/remove)?",
     r"/api/holidays(?:/remove)?",
     r"/api/therapy-names(?:/convert)?",
-    r"/api/fixed-schedule/(check|change|suggestions|together|accept|switch)",
+    r"/api/fixed-schedule/(check|change|suggestions|together|accept|switch|rearrange|apply-move)",
     r"/api/appointments/\d+/(cancel|staff-cancel|move|reservation-preview|reserve)",
     r"/api/calendar/(reservation-preview|reserve)",
     r"/api/schedules/generate",
@@ -296,7 +297,8 @@ def dispatch_shared_api(request, instance, *, prefix: str = "/test") -> bool:
 
     if request.command == "POST" and path in (
             "/api/schedule/move/options", "/api/schedule/history/preview",
-            "/api/fixed-schedule/suggestions", "/api/fixed-schedule/together", "/api/therapy-names/convert"):
+            "/api/fixed-schedule/suggestions", "/api/fixed-schedule/together", "/api/fixed-schedule/rearrange",
+            "/api/therapy-names/convert"):
         # Read-only planning (and the AI's thinking time) must never hold the workflow lock.
         if not hasattr(instance, "previews"):
             instance.previews = {}
@@ -313,6 +315,8 @@ def dispatch_shared_api(request, instance, *, prefix: str = "/test") -> bool:
             body = adapter.read_json()
             if path == "/api/therapy-names/convert":
                 adapter.send_json(web_app.convert_therapy_names())
+            elif path == "/api/fixed-schedule/rearrange":
+                adapter.send_json(web_app.fixed_move_payload(body, save=False))
             elif path.startswith("/api/fixed-schedule/"):
                 adapter.send_json(web_app.fixed_suggestions_payload(body, plan=path.endswith("together")))
             else:
