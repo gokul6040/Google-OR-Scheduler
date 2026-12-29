@@ -266,7 +266,7 @@ main { padding: 32px clamp(20px, 3vw, 42px) 48px; }
 .calendar-surface:has(.doctor-calendar) { max-height: calc(100vh - var(--topbar-height) - 28px); }
 .doctor-calendar { width: max-content; min-width: 100%; }
 .doctor-grid-header, .doctor-grid-row { display: grid; grid-template-columns: 190px var(--session-columns); }
-.doctor-grid-header { position: sticky; top: 0; z-index: 5; min-height: 48px; background: #fbfcfc; border-bottom: 1px solid var(--ink-150); }
+.doctor-grid-header { position: sticky; top: 0; z-index: 5; min-height: 42px; background: #fbfcfc; border-bottom: 1px solid var(--ink-150); }
 .doctor-grid-header .time-corner { position: sticky; left: 0; z-index: 6; align-items: center; justify-content: flex-start; padding: 8px 14px; background: #fbfcfc; }
 .session-header, .break-header { display: flex; align-items: center; justify-content: center; padding: 6px 8px; border-right: 1px solid var(--ink-150); color: var(--ink-700); font-size: .8rem; font-weight: 700; }
 .break-header { flex-direction: column; padding: 6px 2px; color: var(--ink-600); background: var(--ink-100); font-size: .68rem; }
@@ -274,12 +274,12 @@ main { padding: 32px clamp(20px, 3vw, 42px) 48px; }
 .break-cell { background: var(--ink-100); border-right: 1px solid var(--ink-150); }
 .doctor-header { position: sticky; left: 0; z-index: 4; display: flex; align-items: flex-start; justify-content: center; padding: 8px 14px; overflow: hidden; color: var(--ink-800); background: #fbfcfc; border-right: 1px solid var(--ink-150); font-size: .78rem; font-weight: 700; text-align: left; line-height: 1.25; }
 .doctor-header.is-inactive { color: var(--ink-500); }
-.doctor-header { flex-direction: column; gap: 2px; }
+.doctor-header { flex-direction: column; gap: 2px; padding-block: 6px; }
 .doctor-header-name, .doctor-header-department { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .doctor-header-department { color: var(--ink-500); font-size: .7rem; font-weight: 500; }
-.doctor-grid-row { min-height: 76px; border-bottom: 1px solid var(--ink-150); }
-.doctor-cell { display: flex; min-width: 0; flex-direction: column; gap: 3px; padding: 4px; border-right: 1px solid var(--ink-150); }
-.doctor-cell .appointment-card { min-width: 0; min-height: 62px; padding: 7px 6px 5px 8px; }
+.doctor-grid-row { min-height: 48px; border-bottom: 1px solid var(--ink-150); }
+.doctor-cell { display: flex; min-width: 0; flex-direction: column; gap: 3px; padding: 1px 3px; border-right: 1px solid var(--ink-150); }
+.doctor-cell .appointment-card { min-width: 0; min-height: 44px; height: auto; padding: 4px 6px 4px 8px; }
 .doctor-cell .card-time { display: none; }
 .calendar-day-notice { min-height: 420px; }
 .calendar-day-notice.not-scheduled h3 { letter-spacing: .04em; }
@@ -834,6 +834,7 @@ tr[data-open-therapist] { cursor: pointer; }
 .fixed-note { margin: 0 0 14px; padding: 10px 14px; border-radius: var(--radius-sm); color: var(--violet-700); background: var(--violet-100); font-size: .84rem; }
 .fixed-start { white-space: nowrap; display: inline-flex; align-items: center; gap: 8px; color: var(--ink-600); font-size: .78rem; font-weight: 700; }
 .fixed-start input { width:auto; min-height: 34px; padding: 5px 10px; font-size: .8rem; }
+.fixed-day-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 32px; min-width: 0; max-width: 100%; }
 .fixed-days { flex-wrap: wrap; max-width: 100%; height: auto; }
 .fixed-navigation { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:18px; border-bottom:1px solid var(--ink-200); }
 .fixed-navigation [role=tablist] { display:flex; gap:26px; }
@@ -847,7 +848,8 @@ tr[data-open-therapist] { cursor: pointer; }
 #fixedTimetable .fixed-note { background:white; color:var(--ink-700); border:1px solid var(--ink-150); line-height:1.45; }
 #fixedTimetable .fixed-note strong { color:var(--ink-900); }
 @media (max-width:620px) {
-  .fixed-navigation .fixed-start { order:-1; width:100%; justify-content:space-between; }
+  .fixed-day-controls { column-gap: 14px; }
+  .fixed-navigation .fixed-start { padding-bottom: 8px; }
   .fixed-navigation { gap:4px; }
 }
 .fixed-surface .doctor-grid-header, .fixed-surface .doctor-grid-header .time-corner { background: var(--violet-100); }

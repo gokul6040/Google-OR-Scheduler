@@ -55,6 +55,9 @@
 
   function selectTab(name, focus = false) {
     view.tab = name;
+    const dateControl = $(".fixed-start", root);
+    if (name === "timetable") $(".fixed-day-controls", root).prepend(dateControl);
+    else $(".fixed-navigation", root).append(dateControl);
     $$("[data-timetable-filter]", root).forEach((filter) => { filter.hidden = name !== "timetable"; });
     for (const tab of $$("[data-fixed-tab]", root)) {
       const selected = tab.dataset.fixedTab === name;
@@ -89,7 +92,7 @@
           { id: "", name: "All therapists" }, ...data.therapists,
         ], timetableFilters.therapist)}</select></div>
     </div>` : "";
-    root.innerHTML = pageHeading("", "Fixed Schedule", controls);
+    root.innerHTML = pageHeading("", "Weekly Schedule", controls);
     $("h1", root).id = "fixedTitle";
     if (!data.locations.length) {
       root.insertAdjacentHTML("beforeend", '<p class="panel panel-body">No active centres are available.</p>');
@@ -98,7 +101,7 @@
     const issues = data.issues.length;
     root.insertAdjacentHTML("beforeend", `
       <div class="fixed-navigation">
-        <div role="tablist" aria-label="Fixed Schedule">
+        <div role="tablist" aria-label="Weekly Schedule">
           <button type="button" role="tab" id="fixedTimetableTab" data-fixed-tab="timetable" aria-controls="fixedTimetable">Timetable</button>
           <button type="button" role="tab" id="fixedIssuesTab" data-fixed-tab="issues" aria-controls="fixedIssues">Issues <span>${issues}</span></button>
         </div>
@@ -108,12 +111,14 @@
       <div class="fixed-note"><div><strong>${data.inUse
         ? (data.inUseFrom ? "Weekly schedule from " + shortDate(data.inUseFrom) : "Weekly schedule is on")
         : "Weekly schedule is off"}</strong><span>${data.inUse
-        ? "Changes here repeat every week. For a one-day change, use the Schedule calendar."
+        ? "Changes here repeat every week. For a one-day change, use Daily Schedule."
         : "The planner schedules visits. Turn this on to use this weekly timetable instead."}</span></div>
         <button type="button" class="${data.inUse ? "secondary-button" : "primary-button"}" id="fixedSwitch">Turn ${data.inUse ? "off" : "on"}</button></div>
       <div class="schedule-toolbar">
-        <div class="perspective-switcher fixed-days" role="group" aria-label="Choose day">${data.days.map((day) =>
-          `<button type="button" data-fixed-day="${day.weekday}" class="${day.weekday === view.day ? "active" : ""}" aria-pressed="${day.weekday === view.day}">${escapeHtml(day.name)}</button>`).join("")}</div>
+        <div class="fixed-day-controls">
+          <div class="perspective-switcher fixed-days" role="group" aria-label="Choose day">${data.days.map((day) =>
+            `<button type="button" data-fixed-day="${day.weekday}" class="${day.weekday === view.day ? "active" : ""}" aria-pressed="${day.weekday === view.day}">${escapeHtml(day.name)}</button>`).join("")}</div>
+        </div>
         <button type="button" class="secondary-button" id="fixedUndo" ${data.undo ? "" : "disabled"}
           title="${escapeHtml(data.undo?.label || "No upcoming change to undo")}">Undo last change</button>
       </div>
@@ -420,7 +425,7 @@
     const first = dayText(data.nextDays[0].date);
     const empty = data.nextDays.filter((day) => !day.slots && !day.holiday);
     const blocked = on && data.nextDays.every((day) => !day.slots);
-    const { dialog, body } = dialogShell(on ? "Turn on the Fixed Schedule?" : "Turn off the Fixed Schedule?");
+    const { dialog, body } = dialogShell(on ? "Turn on the Weekly Schedule?" : "Turn off the Weekly Schedule?");
     body.innerHTML = `<p><strong>${escapeHtml(centre)}</strong></p>
       <p>${on ? `From ${escapeHtml(first)}, daily visits are copied from this timetable instead of being planned.` : `From ${escapeHtml(first)}, the planner makes this centre’s daily visits again. The timetable is kept.`} Visits already on the calendar don’t change.</p>
       ${on ? `<table class="fixed-next-days"><thead><tr><th>Day</th><th>Slots</th></tr></thead><tbody>${data.nextDays.map((day) => `<tr class="${day.slots || day.holiday ? "" : "is-empty"}"><td>${escapeHtml(dayText(day.date))}</td><td>${day.holiday ? `Holiday: ${escapeHtml(day.holiday)}` : day.slots || "None"}</td></tr>`).join("")}</tbody></table>` : ""}
@@ -435,7 +440,7 @@
       try {
         await api("/api/fixed-schedule/switch", { method: "POST", body: JSON.stringify({ locationId: data.locationId, on }) });
         dialog.close();
-        toast(on ? "Fixed Schedule is on" : "Fixed Schedule is off", `${centre}, from ${first}`);
+        toast(on ? "Weekly Schedule is on" : "Weekly Schedule is off", `${centre}, from ${first}`);
         await load();
       } catch (error) {
         const note = $("[data-error]", body);
