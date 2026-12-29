@@ -710,6 +710,9 @@ input::placeholder, textarea::placeholder { color: var(--ink-400); }
 .shifts-layout { display: grid; grid-template-columns: minmax(240px, 320px) minmax(0, 1fr); gap: 18px; align-items: start; }
 .meetings-centre { min-width: 0; }
 .meetings-centre select { min-width: 0; max-width: min(340px, 65vw); }
+.fixed-filters { display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.fixed-filters > div { flex: 1 1 150px; width: clamp(150px, 16vw, 236px); min-width: 0; }
+.fixed-filters label { display: block; margin-bottom: 4px; color: var(--ink-600); font-size: .74rem; font-weight: 700; }
 .meeting-form { display: grid; gap: 14px; }
 .meeting-form p, .meeting-empty { margin: 0; color: var(--ink-600); font-size: .82rem; }
 .meeting-field { display: grid; gap: 6px; }

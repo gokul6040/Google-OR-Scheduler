@@ -6,6 +6,7 @@
   const root = $("#view-fixed");
   if (!root) return;
   const view = { data: null, location: "", start: "", day: 0, tab: "timetable", request: 0, issueType: "", issueTherapist: "", issueDay: "", issueChild: "" };
+  const timetableFilters = { patient: "", therapist: "" };
   // Issue filters, most important first. The codes come from services/fixed_schedule.py.
   const ISSUE_TYPES = [
     ["Inactive child", ["CHILD_INACTIVE", "CHILD_NOT_FOUND"]],
@@ -54,6 +55,7 @@
 
   function selectTab(name, focus = false) {
     view.tab = name;
+    $$("[data-timetable-filter]", root).forEach((filter) => { filter.hidden = name !== "timetable"; });
     for (const tab of $$("[data-fixed-tab]", root)) {
       const selected = tab.dataset.fixedTab === name;
       tab.setAttribute("aria-selected", String(selected));
@@ -65,9 +67,29 @@
 
   function render() {
     const data = view.data;
-    const centre = data.locations.length ? `<div class="shift-centre-picker meetings-centre"><label for="fixedCentre">Centre</label>
-      <select id="fixedCentre">${optionList(data.locations, data.locationId)}</select></div>` : "";
-    root.innerHTML = pageHeading("", "Fixed Schedule", centre);
+    const patients = new Map(data.patients.map((patient) => [patient.id, {
+      id: patient.id, name: `${patient.name} · ${patient.code}`,
+    }]));
+    for (const entry of [...data.entries, ...data.upcoming]) {
+      if (!patients.has(entry.patientId)) {
+        patients.set(entry.patientId, { id: entry.patientId, name: `${entry.patientName} · ${entry.patientCode}` });
+      }
+    }
+    if (!patients.has(Number(timetableFilters.patient))) timetableFilters.patient = "";
+    if (!data.therapists.some((doctor) => String(doctor.id) === timetableFilters.therapist)) timetableFilters.therapist = "";
+    const controls = data.locations.length ? `<div class="fixed-filters">
+      <div><label for="fixedCentre">Centre</label>
+        <select id="fixedCentre">${optionList(data.locations, data.locationId)}</select></div>
+      <div data-timetable-filter><label for="fixedPatient">Patient</label>
+        <select id="fixedPatient" aria-label="Patient">${optionList([
+          { id: "", name: "All patients" }, ...patients.values(),
+        ], timetableFilters.patient)}</select></div>
+      <div data-timetable-filter><label for="fixedTherapist">Therapist</label>
+        <select id="fixedTherapist" aria-label="Therapist">${optionList([
+          { id: "", name: "All therapists" }, ...data.therapists,
+        ], timetableFilters.therapist)}</select></div>
+    </div>` : "";
+    root.innerHTML = pageHeading("", "Fixed Schedule", controls);
     $("h1", root).id = "fixedTitle";
     if (!data.locations.length) {
       root.insertAdjacentHTML("beforeend", '<p class="panel panel-body">No active centres are available.</p>');
@@ -110,7 +132,29 @@
       });
     });
     renderDay();
-    $("#fixedCentre", root).addEventListener("change", (event) => { view.location = event.target.value; clearIssueFilters(); load(); });
+    $("#fixedCentre", root).addEventListener("change", (event) => {
+      view.location = event.target.value;
+      clearIssueFilters();
+      timetableFilters.patient = timetableFilters.therapist = "";
+      load();
+    });
+    for (const [id, key, placeholder] of [
+      ["fixedPatient", "patient", "Search patient by name or code"],
+      ["fixedTherapist", "therapist", "Search therapist by name"],
+    ]) {
+      const select = $(`#${id}`, root);
+      makeSearchableSelect(select, placeholder);
+      select.tabIndex = -1;
+      select.setAttribute("aria-hidden", "true");
+      $(`label[for="${id}"]`, root).addEventListener("click", (event) => {
+        event.preventDefault();
+        $(`[aria-controls="${id}-options"]`, root).focus();
+      });
+      select.addEventListener("change", () => {
+        timetableFilters[key] = select.value;
+        renderDay();
+      });
+    }
     $("#fixedStart", root).addEventListener("change", (event) => {
       if (!event.target.value) { event.target.value = view.start; return; }
       view.start = event.target.value;
@@ -139,6 +183,12 @@
       const button = event.target.closest("[data-issue-entry]");
       if (!button) return;
       const entry = entryById(button.dataset.issueEntry);
+      for (const id of ["fixedPatient", "fixedTherapist"]) {
+        const select = $(`#${id}`, root);
+        if (!select.value) continue;
+        select.value = "";
+        select.dispatchEvent(new Event("change"));
+      }
       selectTab("timetable");
       showDay(entry.weekday);
       const card = $(`[data-fixed-entry="${entry.id}"]`, root);
@@ -171,24 +221,32 @@
     const surface = $("#fixedSurface", root);
     const entries = data.entries.filter((entry) => entry.weekday === view.day);
     const upcoming = data.upcoming.filter((entry) => entry.weekday === view.day);
+    const matchesPatient = (entry) => !timetableFilters.patient || String(entry.patientId) === timetableFilters.patient;
+    const matchesTherapist = (id) => !timetableFilters.therapist || String(id) === timetableFilters.therapist;
+    const visible = entries.filter((entry) => matchesPatient(entry) && matchesTherapist(entry.therapistId));
     const date = data.days.find((day) => day.weekday === view.day)?.date;
-    $("#fixedSummary", root).innerHTML = `<span><strong>${entries.length}</strong> session${entries.length === 1 ? "" : "s"} every ${escapeHtml(dayName(view.day))} from ${escapeHtml(shortDate(date))}</span>`;
+    const filtered = timetableFilters.patient || timetableFilters.therapist;
+    $("#fixedSummary", root).innerHTML = `<span><strong>${visible.length}</strong> ${filtered ? "matching " : ""}session${visible.length === 1 ? "" : "s"} every ${escapeHtml(dayName(view.day))} from ${escapeHtml(shortDate(date))}</span>`;
     if (!data.therapists.length) {
       surface.innerHTML = `<div class="empty-state"><span class="empty-state-icon">${icon("team")}</span><h3>No active clinicians at this centre</h3><p>Add or reactivate clinicians to start this timetable.</p></div>`;
       return;
     }
-    const doctors = data.therapists;
+    const doctors = data.therapists.filter((doctor) => matchesTherapist(doctor.id));
     const meetings = data.meetings.filter((item) => item.weekday === view.day);
     const header = (doctor) => `<div class="doctor-header${doctor.active ? "" : " is-inactive"}" title="${escapeHtml(`${doctor.name} · ${doctor.department}`)}"><span class="doctor-header-name">${escapeHtml(doctor.name)}</span><span class="doctor-header-department">${escapeHtml(doctor.active ? doctor.department : "Inactive")}</span></div>`;
     const cell = (doctor, session) => {
       const here = entries.filter((entry) => entry.slot === session.id && entry.therapistId === doctor.id);
-      if (here.length) return `<div class="doctor-cell">${here.map(card).join("")}</div>`;
+      if (here.length) {
+        const matching = here.filter(matchesPatient);
+        return `<div class="doctor-cell">${matching.length ? matching.map(card).join("") : "<span>Booked</span>"}</div>`;
+      }
       if (meetings.some((item) => item.start < session.end && session.start < item.end)) return '<div class="doctor-cell meeting-slot">Meeting</div>';
       if (!doctor.active) return '<div class="doctor-cell off-shift">Inactive</div>';
       const later = upcoming.find((entry) => entry.slot === session.id && entry.therapistId === doctor.id);
       const works = doctor.sessions.includes(session.id);
       const dayOff = !doctor.workDays.includes(view.day);
-      const text = later ? `${later.patientName} from ${shortDate(later.startDate)}` : !works ? offShiftLabel(doctor, session) : dayOff ? "Day off" : "";
+      const text = later ? `${matchesPatient(later) ? later.patientName : "Booked"} from ${shortDate(later.startDate)}`
+        : !works ? offShiftLabel(doctor, session) : dayOff ? "Day off" : "";
       return `<div class="doctor-cell fixed-empty${works && !dayOff ? "" : " off-shift"}" data-fixed-slot="${session.id}" data-fixed-doctor="${doctor.id}" tabindex="0" role="button"
         aria-label="Add a child with ${escapeHtml(doctor.name)} on ${escapeHtml(dayName(view.day))} at ${escapeHtml(formatClock(session.start))}">${text ? `<span>${escapeHtml(text)}</span>` : ""}</div>`;
     };
