@@ -875,6 +875,7 @@ function metricCard(label, value, note, style = "") {
 
 let patientDirectoryRequest = 0;
 let zohoRefreshTimer = null;
+let zohoRefreshStarting = false;
 
 // "Refresh from Zoho" (Patients and Clinical team pages): runs the nightly import now
 // (server-side, in the background), then reloads whichever list is open.
@@ -922,7 +923,7 @@ function showZohoRefresh(status) {
   const running = status.state === "RUNNING";
   const when = (value) => value ? new Date(value).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }) : "";
   $$("[data-zoho-refresh]").forEach((button) => {
-    button.disabled = running;
+    button.disabled = running || zohoRefreshStarting;
     button.innerHTML = `${icon("activity")}${running ? "Refreshing…" : "Refresh from Zoho"}`;
   });
   $$("[data-zoho-refresh-status]").forEach((line) => {
@@ -969,11 +970,43 @@ async function pollZohoRefresh(reloadWhenDone = true) {
   } catch (_) { /* Status is optional; the list and button keep working. */ }
 }
 
+function confirmZohoRefresh(event) {
+  const trigger = event.currentTarget;
+  if (trigger.disabled || zohoRefreshStarting || $("#zohoRefreshConfirm")) return;
+  const dialog = document.createElement("dialog");
+  dialog.id = "zohoRefreshConfirm";
+  dialog.className = "visit-move-dialog";
+  dialog.setAttribute("aria-labelledby", "zohoRefreshTitle");
+  dialog.setAttribute("aria-describedby", "zohoRefreshDescription");
+  dialog.innerHTML = `<div class="visit-move-head"><h3 id="zohoRefreshTitle">Refresh from Zoho?</h3></div>
+    <form method="dialog" class="visit-move-body">
+      <p id="zohoRefreshDescription">This will import the latest patient and clinician records from Zoho. Are you sure you want to continue?</p>
+      <div class="move-actions">
+        <button class="secondary-button" type="submit" value="no" autofocus>No</button>
+        <button class="primary-button" type="submit" value="yes">Yes, refresh</button>
+      </div>
+    </form>`;
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    if (dialog.returnValue === "yes" && !trigger.disabled) startZohoRefresh();
+  }, { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 async function startZohoRefresh() {
+  if (zohoRefreshStarting) return;
+  zohoRefreshStarting = true;
+  $$("[data-zoho-refresh]").forEach((button) => { button.disabled = true; });
   try {
-    showZohoRefresh(await api("/api/zoho/refresh", { method: "POST", body: "{}" }));
+    const status = await api("/api/zoho/refresh", { method: "POST", body: "{}" });
+    zohoRefreshStarting = false;
+    showZohoRefresh(status);
+    window.clearTimeout(zohoRefreshTimer);
     zohoRefreshTimer = window.setTimeout(() => pollZohoRefresh(true), 3000);
   } catch (error) {
+    zohoRefreshStarting = false;
+    $$("[data-zoho-refresh]").forEach((button) => { button.disabled = false; });
     toast("Couldn’t refresh", error.message, "error");
   }
 }
@@ -1129,7 +1162,7 @@ function renderPatientsView() {
     $("#patientPrev", root).addEventListener("click", () => { state.patientPage--; renderPatientsView(); });
     $("#patientNext", root).addEventListener("click", () => { state.patientPage++; renderPatientsView(); });
     if ($("[data-zoho-refresh]", root)) {
-      $("[data-zoho-refresh]", root).addEventListener("click", startZohoRefresh);
+      $("[data-zoho-refresh]", root).addEventListener("click", confirmZohoRefresh);
       pollZohoRefresh(false);  // Show the last refresh, or resume watching one already running.
     }
   }
@@ -1510,7 +1543,7 @@ async function loadTeamView() {
     });
     $('[data-team-calendar]', root).addEventListener("click", () => setView("schedule"));
     if ($("[data-zoho-refresh]", root)) {
-      $("[data-zoho-refresh]", root).addEventListener("click", startZohoRefresh);
+      $("[data-zoho-refresh]", root).addEventListener("click", confirmZohoRefresh);
       pollZohoRefresh(false);  // Show the last refresh, or resume watching one already running.
     }
     renderTeamView();

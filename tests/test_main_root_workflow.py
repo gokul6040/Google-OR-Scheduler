@@ -800,6 +800,14 @@ def test_fixed_removal_requires_current_review_across_requests(root_main):
                    removalVersion=current["removalVersion"])
     assert payload(save, confirm)[0] == 200
     assert not payload("/api/fixed-schedule")[1]["entries"]
+    version = payload("/api/fixed-schedule")[1]["undo"]["id"]
+    undo = dict(base, action="undo", versionId=version)
+    status, preview = payload(check, undo)
+    assert status == 200 and len(preview["restored"]) == 2
+    assert not payload("/api/fixed-schedule")[1]["entries"]
+    assert payload(save, undo)[0] == 200
+    assert len(payload("/api/fixed-schedule")[1]["entries"]) == 2
+    assert payload(save, undo)[0] == 409
 
 
 def test_fixed_schedule_suggestions_use_the_workflow_store_and_save_once(root_main, monkeypatch):

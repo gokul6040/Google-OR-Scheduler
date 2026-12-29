@@ -9,7 +9,7 @@ import json
 from sqlalchemy.orm import Session
 
 from scheduling.slot_config import slot_window, slots_overlap
-from services.fixed_schedule import _hhmm, _number, _prepare_write, first_day, store, today_ist
+from services.fixed_schedule import _hhmm, _number, _prepare_write, first_day, save_batch, today_ist
 from services.fixed_suggestions import Board, ask_ai
 from services.therapist_work_days import DAY_NAMES
 
@@ -183,6 +183,6 @@ def apply(session: Session, request: dict, result: dict, index: int, *, actor: s
     if errors or checked != moves:
         raise ValueError("This option no longer fits. Please drag the visit again.")
     _, changes = board.plan([], moves)
-    for old, new in changes:
-        store(session, "move", board.start, old, new, actor)
+    save_batch(session, board.start, [("move", old, new) for old, new in changes],
+               actor=actor, label="Move weekly visit")
     return len(changes)

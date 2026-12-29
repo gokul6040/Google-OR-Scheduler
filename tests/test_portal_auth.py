@@ -204,6 +204,53 @@ def test_doctor_cannot_write_or_choose_another_clinician(store, server):
     assert json.loads(body)['sessions'] == []
 
 
+def test_doctor_centre_calendar_uses_account_centre(store, server):
+    from zoneinfo import ZoneInfo
+
+    today = datetime.now(ZoneInfo('Asia/Kolkata')).date()
+    with store.sessions.begin() as s:
+        s.add(Location(id=2, name='Other centre', capacity=4))
+        s.add_all([
+            Therapist(id=3, therapist_code='D3', name='Doctor 3', department_id=1, location_id=2),
+            Therapist(id=4, therapist_code='D4', name='Doctor 4', department_id=1, location_id=1, active=False),
+            Therapist(id=5, therapist_code='D5', name='Doctor 5', department_id=1, location_id=1),
+        ])
+        assignments = [(1, 1), (2, 1), (3, 2), (4, 1), (2, 2), (3, 1)]
+        for patient, (clinician, centre) in enumerate(assignments, 1):
+            s.add(Patient(id=patient, patient_code=f'P{patient}', name=f'Child {patient}'))
+            s.add(TreatmentRequirement(id=patient, patient_id=patient, department_id=1,
+                                       assigned_therapist_id=clinician, sessions_per_week=2, sequence_order=1))
+            for offset in (0, 1, 2):
+                s.add(Appointment(patient_id=patient, treatment_requirement_id=patient,
+                                  therapist_id=clinician, department_id=1, location_id=centre,
+                                  date=today + timedelta(days=offset), slot_index=patient-1,
+                                  status=AppointmentStatus.PENDING_CONFIRMATION if patient == 2
+                                  else AppointmentStatus.CONFIRMED))
+        s.add(Appointment(patient_id=1, treatment_requirement_id=1, therapist_id=1, department_id=1,
+                          location_id=1, date=today, slot_index=9, status=AppointmentStatus.CANCELLED_OTHER))
+    first, _ = account(store, 'first@example.com', 'doctor', 1)
+    second, _ = account(store, 'second@example.com', 'doctor', 3)
+    endpoint = '/api/doctor/centre-calendar'
+    assert request(server, 'GET', endpoint)[0] == 401
+    assert request(server, 'POST', endpoint, first)[0] == 403
+    assert request(server, 'GET', endpoint + '?day=nextweek', first)[0] == 400
+    for day, offset in [('today', 0), ('tomorrow', 1)]:
+        for token, centre, clinicians, patients in [
+            (first, 'Centre', [1, 2, 5], ['Child 1', 'Child 2']),
+            (second, 'Other centre', [3], ['Child 3']),
+        ]:
+            status, body, _ = request(server, 'GET', endpoint + f'?day={day}&locationId=99&clinicianId=99', token)
+            assert status == 200
+            result = json.loads(body)
+            assert result['date'] == (today + timedelta(days=offset)).isoformat()
+            assert result['centre'] == centre
+            assert [row['id'] for row in result['clinicians']] == clinicians
+            assert [row['patient'] for row in result['sessions']] == patients
+            assert set(result['sessions'][0]) == {'clinicianId', 'slot', 'patient', 'therapy', 'status'}
+    _, body, _ = request(server, 'GET', '/api/doctor/schedule?day=today', first)
+    assert [row['patient'] for row in json.loads(body)['sessions']] == ['Child 1']
+
+
 def test_machine_credential_cannot_manage_users_and_old_shared_key_is_rejected(store, server, monkeypatch):
     monkeypatch.setenv('PORTAL_MACHINE_TOKEN', 'new-machine-credential')
     monkeypatch.setenv('MAIN_WORKFLOW_ADMIN_TOKEN', 'old-shared-key')

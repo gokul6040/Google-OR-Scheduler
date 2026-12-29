@@ -46,9 +46,11 @@ Existing users manages accounts and sits between Users and Change password in
 the shared workspace sidebar. Activity records remain stored, but recent activity
 is not displayed in the interface.
 Doctors are linked to one active clinician; every request checks both account and
-clinician status. They can only read their own Today/Tomorrow appointments (India
-time), with minimal patient identity, therapy, time, location and status fields.
-No clinician ID supplied by the browser controls this query.
+clinician status. My sessions shows their Today/Tomorrow appointments and cancellations
+in India time. Centre calendar shows confirmed and pending appointments for active clinicians
+at the signed-in clinician's primary centre. Both the appointment and the clinician must
+belong to that centre. The calendar displays patient name, therapy, time and status.
+The portal determines the clinician and centre from the account on each request.
 
 Admins can **Edit** an account's name, email and clinician link (the role never changes);
 for example, hand a test account to the real doctor by changing its email, then Reset password.

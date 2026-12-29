@@ -114,6 +114,8 @@
       <div class="schedule-toolbar">
         <div class="perspective-switcher fixed-days" role="group" aria-label="Choose day">${data.days.map((day) =>
           `<button type="button" data-fixed-day="${day.weekday}" class="${day.weekday === view.day ? "active" : ""}" aria-pressed="${day.weekday === view.day}">${escapeHtml(day.name)}</button>`).join("")}</div>
+        <button type="button" class="secondary-button" id="fixedUndo" ${data.undo ? "" : "disabled"}
+          title="${escapeHtml(data.undo?.label || "No upcoming change to undo")}">Undo last change</button>
       </div>
       <div class="calendar-summary" id="fixedSummary"></div>
       <div class="calendar-surface fixed-surface" id="fixedSurface"></div>
@@ -162,6 +164,7 @@
     });
     $$("[data-fixed-day]", root).forEach((button) => button.addEventListener("click", () => showDay(Number(button.dataset.fixedDay))));
     $("#fixedSwitch", root).addEventListener("click", openSwitch);
+    $("#fixedUndo", root).addEventListener("click", openUndo);
     renderIssues();
     [["issueTherapist", "change"], ["issueDay", "change"], ["issueChild", "input"]].forEach(([name, type]) =>
       $(`#${name}`, root)?.addEventListener(type, (event) => { view[name] = event.target.value; renderIssues(); }));
@@ -362,6 +365,51 @@
     dialog.addEventListener("close", () => dialog.remove());
     dialog.showModal();
     return { dialog, body: $(".visit-move-body", dialog) };
+  }
+
+  async function openUndo() {
+    const { locationId, undo } = view.data;
+    if (!undo) return;
+    const request = { action: "undo", locationId, versionId: undo.id };
+    const post = (path) => api(`/api/fixed-schedule/${path}`, { method: "POST", body: JSON.stringify(request) });
+    const { dialog, body } = dialogShell("Undo last weekly change?");
+    body.innerHTML = '<div class="loading-state" role="status"><span class="spinner"></span>Checking what would change…</div>';
+    let preview;
+    try {
+      preview = await post("check");
+    } catch (error) {
+      body.innerHTML = `<p class="move-error" role="alert">${escapeHtml(error.message)}</p>
+        <div class="move-actions"><button type="button" class="secondary-button" data-close-undo>Close</button></div>`;
+      $("[data-close-undo]", body).onclick = () => dialog.close();
+      return;
+    }
+    if (!dialog.open) return;
+    const list = (title, rows) => rows.length ? `<h4>${title}</h4><ul>${rows.map((row) =>
+      `<li>${escapeHtml(row.child)} · ${escapeHtml(row.therapy)} with ${escapeHtml(row.therapist)} · ${escapeHtml(row.day)} ${escapeHtml(row.time)}</li>`).join("")}</ul>` : "";
+    body.innerHTML = `<p><strong>${escapeHtml(preview.label)}</strong> · From ${escapeHtml(shortDate(preview.effective))}</p>
+      ${list("Remove from the weekly timetable", preview.current)}
+      ${list("Restore to the weekly timetable", preview.restored)}
+      <p class="move-note">Appointments already on the daily calendar stay as they are.</p>
+      <p class="move-error" role="alert" data-undo-error hidden></p>
+      <div class="move-actions"><button type="button" class="secondary-button" data-close-undo>Cancel</button>
+        <button type="button" class="primary-button" data-confirm-undo>Confirm undo</button></div>`;
+    $("[data-close-undo]", body).onclick = () => dialog.close();
+    const confirm = $("[data-confirm-undo]", body);
+    confirm.onclick = async () => {
+      confirm.disabled = true;
+      try {
+        await post("change");
+        dialog.close();
+        toast("Change undone", preview.label);
+        await load();
+      } catch (error) {
+        const note = $("[data-undo-error]", body);
+        note.textContent = error.message;
+        note.hidden = false;
+        confirm.disabled = false;
+        await load();
+      }
+    };
   }
 
   function openSwitch() {

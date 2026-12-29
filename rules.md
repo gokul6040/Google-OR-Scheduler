@@ -50,6 +50,16 @@ User decisions (24 Dec 2026): the daily message uses the approved template `eic_
 
 ## Fixed Schedule: one weekly timetable per centre — 23 December 2026
 
+- **Undo last change** previews and reverses the latest upcoming timetable edit for the selected
+  centre. Restore a replacement in one step, or undo separate saves one at a time in reverse order.
+  A multi-session removal, weekly visit move, or accepted suggestion is one change. Recheck the
+  reviewed change and restored slots before applying. Skip batches that have already taken effect
+  when looking for the latest upcoming edit, including at confirmation. New SQLite timetable
+  bookings reserve fresh IDs across centres so that Undo can restore deleted entries safely.
+  Earlier weeks and existing daily appointments
+  stay as saved. Undo history starts with edits saved after this feature is enabled. Covered by
+  `tests/test_fixed_schedule.py`.
+
 User decisions (21–23 Dec 2026): the daily plan will come from a Monday–Saturday timetable that
 repeats every week. Each centre fills its own. Staff change it in a **Fixed Schedule** tab.
 
@@ -2411,10 +2421,13 @@ and the opt-in `tests/test_zoho_http_reliability.py` Postman HTTP checks.
 - Admins can use all centres and portal functions, create admins and clinician-linked
   doctors, reset passwords, activate/deactivate accounts, and read recent activity.
   The last active admin cannot be deactivated, including concurrent account changes.
-- Doctors are view-only and can access only their own Today/Tomorrow sessions in
-  India time. The server selects the clinician from the account and checks that the
-  clinician remains active. Admin APIs, other schedules, patient directories,
-  workflow aliases and the test workspace are denied to doctors.
+- Doctors are view-only. My sessions shows the signed-in clinician's Today/Tomorrow
+  appointments in India time. Centre calendar shows confirmed and pending appointments
+  for active clinicians at the signed-in clinician's primary centre on those same dates.
+  Both the clinician and appointment must belong to that centre. The server derives
+  the centre and clinician from the signed-in account. Admin APIs, other centres,
+  patient directories, workflow aliases and the test workspace are denied to doctors.
+  Covered by `test_doctor_centre_calendar_uses_account_centre`.
 - The doctor's Schedule tab shows only confirmed and pending-confirmation appointments
   for the selected Today/Tomorrow date. Cancellations and released-for-rescheduling
   appointments appear separately in Cancellations, so a cancelled slot does not

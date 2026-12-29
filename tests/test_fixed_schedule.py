@@ -72,6 +72,108 @@ def slots(view):
     return [(e["patientName"], e["weekday"], e["slot"]) for e in view["entries"]]
 
 
+def test_undo_skips_changes_that_took_effect_since_review(clinic):
+    later = "2027-01-04"
+    clinic.add(start=later)
+    future = clinic.body("undo", versionId=clinic.view(later)["undo"]["id"])
+    clinic.add(child=1, slot=1)
+    recent = clinic.body("undo", versionId=clinic.view()["undo"]["id"])
+    check_change(clinic.session, recent, today=TODAY)
+    with pytest.raises(ValueError, match="review again"):
+        check_change(clinic.session, future, today=TODAY)
+    today = date.fromisoformat(START)
+    with pytest.raises(ValueError):
+        save_change(clinic.session, recent, actor="tester", today=today)
+    clinic.session.rollback()
+
+    def view():
+        return overview(clinic.session, clinic.centre.id, later, today=today)
+
+    assert view()["undo"]["id"] == future["versionId"]
+    preview = check_change(clinic.session, future, today=today)
+    assert [item["child"] for item in preview["current"]] == ["Child 0"]
+    save_change(clinic.session, future, actor="tester", today=today)
+    clinic.session.commit()
+    assert slots(view()) == [("Child 1", 0, 1)]
+    assert view()["undo"] is None
+
+
+def test_undo_after_another_centre_books_a_different_child(clinic):
+    original = clinic.add()["entryId"]
+    clinic.save(clinic.body("remove", entryId=original))
+    request = clinic.body("undo", versionId=clinic.view()["undo"]["id"])
+    check_change(clinic.session, request, today=TODAY)
+    other = clinic.add(child=1, doctor=2, locationId=clinic.other.id)["entryId"]
+    assert other != original
+    clinic.save(request)
+    assert slots(clinic.view()) == [("Child 0", 0, 0)]
+    assert slots(clinic.view(location=clinic.other)) == [("Child 1", 0, 0)]
+    assert clinic.session.get(FixedScheduleEntry, original).patient_id == clinic.children[0].id
+
+
+def test_sqlite_recovers_deleted_ids_from_pre_upgrade_history(clinic):
+    entry = clinic.add()["entryId"]
+    clinic.save(clinic.body("remove", entryId=entry))
+    # Reproduce a database saved before the ID counter existed.
+    clinic.session.connection().exec_driver_sql("DROP TABLE fixed_schedule_sequence")
+    clinic.session.commit()
+    later = clinic.add(child=1, doctor=2, locationId=clinic.other.id)["entryId"]
+    assert later > entry
+    clinic.save(clinic.body("undo", versionId=clinic.view()["undo"]["id"]))
+    assert slots(clinic.view()) == [("Child 0", 0, 0)]
+
+
+def test_undo_of_add_does_not_release_id_for_next_booking(clinic):
+    original = clinic.add()["entryId"]
+    clinic.save(clinic.body("undo", versionId=clinic.view()["undo"]["id"]))
+    assert clinic.add(child=1)["entryId"] > original
+
+
+def test_undo_replacement_restores_previous_child_and_preserves_earlier_weeks(clinic):
+    entry = clinic.add()["entryId"]
+    following = "2027-01-04"
+    clinic.save(clinic.body("replace", following, entryId=entry, patientId=clinic.children[1].id))
+    assert slots(clinic.view(following)) == [("Child 1", 0, 0)]
+    body = clinic.body("undo", versionId=clinic.view(following)["undo"]["id"])
+    preview = check_change(clinic.session, body, today=TODAY)
+    assert [row["child"] for row in preview["current"]] == ["Child 1"]
+    assert [row["child"] for row in preview["restored"]] == ["Child 0"]
+    clinic.save(body)
+    assert slots(clinic.view(following)) == slots(clinic.view()) == [("Child 0", 0, 0)]
+    assert clinic.session.scalar(select(Appointment.id)) is None
+    with pytest.raises(ValueError, match="review again"):
+        clinic.save(body)
+
+
+def test_undo_separate_saves_reverses_add_then_whole_day_removal(clinic):
+    first = clinic.add()["entryId"]
+    second = clinic.add(doctor=1, slot=1)["entryId"]
+    clinic.save(clinic.body("remove", entryId=first, removeScope="day", reviewedIds=[first, second]))
+    remove_version = clinic.view()["undo"]["id"]
+    clinic.add(child=1)
+    pending_removal = clinic.body("undo", versionId=remove_version)
+    with pytest.raises(ValueError, match="review again"):
+        clinic.save(pending_removal)
+    clinic.session.rollback()
+    clinic.save(clinic.body("undo", versionId=clinic.view()["undo"]["id"]))
+    assert slots(clinic.view()) == []
+    clinic.save(pending_removal)
+    assert slots(clinic.view()) == [("Child 0", 0, 0), ("Child 0", 0, 1)]
+
+
+def test_undo_rechecks_conflicts_and_keeps_other_centre(clinic):
+    entry = clinic.add()["entryId"]
+    clinic.save(clinic.body("remove", entryId=entry, start="2027-01-04"))
+    request = clinic.body("undo", versionId=clinic.view()["undo"]["id"])
+    check_change(clinic.session, request, today=TODAY)
+    clinic.add(doctor=2, start="2027-01-04", locationId=clinic.other.id)
+    with pytest.raises(ValueError, match="conflict"):
+        clinic.save(request)
+    clinic.session.rollback()
+    assert slots(clinic.view("2027-01-04", location=clinic.other)) == [("Child 0", 0, 0)]
+    assert slots(clinic.view("2027-01-04")) == []
+
+
 def test_an_added_child_repeats_every_week_and_creates_no_visits(clinic):
     assert next_monday(TODAY).isoformat() == START
     assert overview(clinic.session, clinic.centre.id, None, today=TODAY)["startDate"] == START

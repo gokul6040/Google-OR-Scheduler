@@ -4,6 +4,7 @@ from sqlalchemy import select
 
 from database.models import Appointment, CentreMeeting
 from services.fixed_move import apply, preview
+from services.fixed_schedule import overview, save_change
 from tests.test_fixed_suggestions import OFF, START, TODAY, ai, clinic
 
 
@@ -34,6 +35,13 @@ def test_weekly_rearrangement_preserves_whole_visits_and_earlier_weeks(clinic):
     assert not clinic.session.scalar(select(Appointment))
     with pytest.raises(ValueError, match="changed"):
         apply(clinic.session, body, result, 0, actor="test", today=TODAY)
+    clinic.session.rollback()
+    view = overview(clinic.session, body["locationId"], body["startDate"], today=TODAY)
+    save_change(clinic.session, dict(body, action="undo", versionId=view["undo"]["id"]),
+                actor="test", today=TODAY)
+    clinic.session.commit()
+    assert clinic.times("N", body["startDate"]) == [(0, 0, "B"), (0, 1, "F")]
+    assert clinic.times("Q", body["startDate"]) == [(0, 3, "F"), (0, 4, "G")]
 
 
 def test_recheck_conflict_after_preview(clinic):

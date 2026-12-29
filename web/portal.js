@@ -394,23 +394,92 @@
       renderRows();
     }
   }
-  async function showDoctor(day = 'today', view = 'schedule') {
-    const data = await api('/api/doctor/schedule?day=' + day);
+  const doctorStatus = status => ({
+    CONFIRMED: 'Confirmed', PENDING_CONFIRMATION: 'Pending confirmation',
+    CANCELLED_PATIENT: 'Cancelled by patient', CANCELLED_OTHER: 'Cancelled',
+    NEEDS_RESCHEDULING: 'Cancelled',
+  })[status] || status.replaceAll('_', ' ').toLowerCase();
+
+  function personalSchedule(data, view, dateLabel) {
+    const cancelled = data.cancellations || [];
+    const isCancelled = view === 'cancellations';
+    const rows = isCancelled ? cancelled : data.sessions;
+    return `<div class="doctor-view-tabs" role="group" aria-label="My session status">
+      <button id="doctorSchedule" aria-pressed="${!isCancelled}">Schedule <span>${data.sessions.length}</span></button>
+      <button id="doctorCancellations" aria-pressed="${isCancelled}">Cancellations <span>${cancelled.length}</span></button>
+      </div>${rows.length ? `<div class="doctor-table-scroll"><table class="portal-table doctor-table"><caption class="doctor-table-caption">${isCancelled ? 'Cancelled appointments' : 'Confirmed and pending appointments'} for ${escape(dateLabel)}</caption><thead><tr><th scope="col">Time</th><th scope="col">Patient</th><th scope="col">Therapy</th><th scope="col">Location</th><th scope="col">Status</th></tr></thead><tbody>${rows.map(s => `<tr><td class="doctor-time">${escape(s.time)}</td><td><strong>${escape(s.patient)}</strong><small>${escape(s.code)}</small></td><td>${escape(s.therapy)}</td><td class="doctor-location">${escape(s.location)}</td><td><span class="doctor-status ${s.status === 'CONFIRMED' ? 'is-confirmed' : ''}">${escape(doctorStatus(s.status))}</span></td></tr>`).join('')}</tbody></table></div>` : `<div class="doctor-empty"><h2>${isCancelled ? 'No cancellations' : 'No sessions scheduled'}</h2><p>${isCancelled ? 'There are no cancelled appointments for this day.' : 'Confirmed and pending appointments for this day will appear here.'}</p></div>`}`;
+  }
+
+  function centreCalendar(data, dateLabel) {
+    const cells = new Map();
+    for (const session of data.sessions) {
+      const key = `${session.clinicianId}:${session.slot}`;
+      if (!cells.has(key)) cells.set(key, []);
+      cells.get(key).push(session);
+    }
+    const personal = signedInUser?.clinicianId;
+    return `<header class="centre-calendar-heading"><div><h2>${escape(data.centre)}</h2>
+        <p>${escape(dateLabel)}</p></div><span class="soft-pill">${data.clinicians.length} clinicians · ${data.sessions.length} sessions</span></header>
+      ${!data.times.length ? '<div class="doctor-empty"><h2>No centre sessions scheduled</h2><p>Confirmed and pending sessions for this day will appear here.</p></div>' : ''}
+      <div class="doctor-table-scroll centre-calendar-scroll" role="region" aria-label="Centre calendar grid" tabindex="0">
+        <table class="centre-calendar"><caption class="doctor-table-caption">${escape(data.centre)} sessions for ${escape(dateLabel)}</caption>
+          <thead><tr><th scope="col">Therapist</th>${data.times.map(t => `<th scope="col">${escape(t.label)}</th>`).join('')}</tr></thead>
+          <tbody>${data.clinicians.map(d => `<tr><th scope="row"><strong>${escape(d.name)}</strong>
+            <small>${escape(d.therapy)}${d.id === personal ? ' · You' : ''}</small></th>
+            ${data.times.map(t => {
+              const sessions = cells.get(`${d.id}:${t.slot}`) || [];
+              return `<td>${sessions.map(s => `<div class="centre-session ${s.status === 'CONFIRMED' ? 'is-confirmed' : ''}">
+                <strong>${escape(s.patient)}</strong><span>${escape(s.therapy)}</span>
+                <small>${escape(doctorStatus(s.status))}</small></div>`).join('')}</td>`;
+            }).join('')}</tr>`).join('')}</tbody>
+        </table>
+      </div>`;
+  }
+
+  let doctorRequest = 0;
+  async function showDoctor(day = 'today', view = 'schedule', focusId = null) {
+    const request = ++doctorRequest;
+    const centre = view === 'centre';
+    const endpoint = centre ? 'centre-calendar' : 'schedule';
+    const panel = main.querySelector('#doctorPanel');
+    panel?.setAttribute('aria-busy', 'true');
+    let data;
+    try {
+      data = await api(`/api/doctor/${endpoint}?day=${day}`);
+    } catch (error) {
+      if (request !== doctorRequest) return;
+      panel?.removeAttribute('aria-busy');
+      const notice = main.querySelector('#doctorNotice');
+      if (notice) { notice.textContent = error.message; return; }
+      throw error;
+    }
+    if (request !== doctorRequest) return;
     document.body.classList.add('portal-doctor-page');
     document.querySelector('.portal-header > a')?.remove();
-    document.title = 'My sessions · Schedule';
-    const cancelled = data.cancellations || [];
-    const rows = view === 'cancellations' ? cancelled : data.sessions;
+    document.title = 'Therapist schedule · EIC Therapy Scheduler';
     const dateLabel = new Intl.DateTimeFormat('en-IN', {weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'}).format(new Date(data.date + 'T12:00:00'));
-    const statuses = {CONFIRMED: 'Confirmed', PENDING_CONFIRMATION: 'Pending confirmation', CANCELLED_PATIENT: 'Cancelled by patient', CANCELLED_OTHER: 'Cancelled', NEEDS_RESCHEDULING: 'Cancelled'};
     const greeting = `Hi, ${signedInUser?.name?.trim() || 'there'}`;
-    const introduction = view === 'cancellations' ? `Here are your cancellations for ${day}.` : `Here's your schedule for ${day}.`;
-    main.innerHTML = `<div class="doctor-heading"><div><h1>${escape(greeting)}</h1><p>${escape(introduction)}<span class="doctor-date">${escape(dateLabel)}</span></p></div><div class="doctor-day-switch" role="group" aria-label="Schedule day"><button id="today" aria-pressed="${day === 'today'}">Today</button><button id="tomorrow" aria-pressed="${day === 'tomorrow'}">Tomorrow</button></div></div>
-      <section class="doctor-schedule" data-view="${view}" aria-label="Daily sessions"><div class="doctor-view-tabs" role="group" aria-label="Appointment view"><button id="doctorSchedule" aria-pressed="${view === 'schedule'}">Schedule <span>${data.sessions.length}</span></button><button id="doctorCancellations" aria-pressed="${view === 'cancellations'}">Cancellations <span>${cancelled.length}</span></button></div>
-      ${rows.length ? `<div class="doctor-table-scroll"><table class="portal-table doctor-table"><caption class="doctor-table-caption">${view === 'cancellations' ? 'Cancelled appointments' : 'Confirmed and pending appointments'} for ${escape(dateLabel)}</caption><thead><tr><th scope="col">Time</th><th scope="col">Patient</th><th scope="col">Therapy</th><th scope="col">Location</th><th scope="col">Status</th></tr></thead><tbody>${rows.map(s => `<tr><td class="doctor-time">${escape(s.time)}</td><td><strong>${escape(s.patient)}</strong><small>${escape(s.code)}</small></td><td>${escape(s.therapy)}</td><td class="doctor-location">${escape(s.location)}</td><td><span class="doctor-status ${s.status === 'CONFIRMED' ? 'is-confirmed' : ''}">${escape(statuses[s.status] || s.status.replaceAll('_', ' ').toLowerCase())}</span></td></tr>`).join('')}</tbody></table></div>` : `<div class="doctor-empty"><h2>${view === 'cancellations' ? 'No cancellations' : 'No sessions scheduled'}</h2><p>${view === 'cancellations' ? 'There are no cancelled appointments for this day.' : 'Confirmed and pending appointments for this day will appear here.'}</p></div>`}</section>`;
-    for (const name of ['today', 'tomorrow']) document.getElementById(name).onclick = () => showDoctor(name, view).catch(showError);
-    document.querySelector('#doctorSchedule').onclick = () => showDoctor(day, 'schedule').catch(showError);
-    document.querySelector('#doctorCancellations').onclick = () => showDoctor(day, 'cancellations').catch(showError);
+    main.innerHTML = `<div class="doctor-heading"><div><h1>${escape(greeting)}</h1><p class="doctor-date">${escape(dateLabel)}</p></div>
+      <div class="doctor-day-switch" role="group" aria-label="Schedule day"><button id="today" aria-pressed="${day === 'today'}">Today</button><button id="tomorrow" aria-pressed="${day === 'tomorrow'}">Tomorrow</button></div></div>
+      <p class="portal-error" id="doctorNotice" role="alert"></p>
+      <section class="doctor-schedule" data-view="${view}"><div class="doctor-view-tabs doctor-primary-tabs" role="tablist" aria-label="Schedule view">
+        <button type="button" role="tab" id="doctorMine" aria-selected="${!centre}" tabindex="${centre ? -1 : 0}" aria-controls="doctorPanel">My sessions</button>
+        <button type="button" role="tab" id="doctorCentre" aria-selected="${centre}" tabindex="${centre ? 0 : -1}" aria-controls="doctorPanel">Centre calendar</button></div>
+        <div id="doctorPanel" role="tabpanel" aria-labelledby="${centre ? 'doctorCentre' : 'doctorMine'}">
+        ${centre ? centreCalendar(data, dateLabel) : personalSchedule(data, view, dateLabel)}</div></section>`;
+    for (const name of ['today', 'tomorrow']) document.getElementById(name).onclick = () => showDoctor(name, view, name).catch(showError);
+    for (const [id, next] of [['doctorMine', 'schedule'], ['doctorCentre', 'centre'], ['doctorSchedule', 'schedule'], ['doctorCancellations', 'cancellations']]) {
+      const button = document.getElementById(id);
+      if (button) button.onclick = () => showDoctor(day, next, id).catch(showError);
+    }
+    main.querySelector('[role="tablist"]').addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const id = event.key === 'Home' ? 'doctorMine' : event.key === 'End' ? 'doctorCentre'
+        : event.target.id === 'doctorMine' ? 'doctorCentre' : 'doctorMine';
+      document.getElementById(id).click();
+    });
+    if (focusId) document.getElementById(focusId)?.focus({preventScroll: true});
   }
   function showError(error) { if (main) main.textContent = error.message + ' Refresh to try again.'; }
   async function start() {

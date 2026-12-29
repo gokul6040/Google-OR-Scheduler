@@ -436,8 +436,14 @@ def test_free_gap_ranks_before_moving_another_family(clinic):
     continuous = next(o for o in options if not o["gapTime"])
     assert len(continuous["families"]) == 1
     assert all(o["waitMinutes"] > 0 for o in options if o["gapTime"])
+    before = overview(clinic.session, clinic.centre.id, START, today=TODAY)["entries"]
     clinic.accept(entry, continuous)
     assert [slot for _, slot, _ in clinic.times("N")] == [0, 1, 2]
+    view = overview(clinic.session, clinic.centre.id, START, today=TODAY)
+    request = clinic.body(entry, action="undo", versionId=view["undo"]["id"])
+    save_change(clinic.session, request, actor="test", today=TODAY)
+    clinic.session.commit()
+    assert overview(clinic.session, clinic.centre.id, START, today=TODAY)["entries"] == before
 
 
 def test_valid_but_more_disruptive_ai_cannot_outrank_solver(clinic):

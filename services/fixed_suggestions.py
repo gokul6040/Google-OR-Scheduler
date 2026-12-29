@@ -22,7 +22,8 @@ from scheduling.slot_config import slot_window, slots_overlap
 from scheduling.types import meeting_blocks_slot
 from services import move_ai
 from services.fixed_schedule import (
-    Book, Placement, _clock, _covers, _hhmm, _number, _prepare_write, _read_change, ended, first_day, parse_start, store, today_ist,
+    Book, Placement, _clock, _covers, _hhmm, _number, _prepare_write, _read_change, ended, first_day, parse_start,
+    save_batch, today_ist,
 )
 from services.shift_service import centre_timetable, clock_key
 from services.therapist_work_days import DAY_NAMES, days_for
@@ -741,8 +742,8 @@ def accept(session: Session, body: dict, *, actor: str, today: date | None = Non
     if problems:
         raise ValueError("This can no longer be saved: " + " ".join(problems))
     _, changes = board.plan(adds, moves)
-    for old, new in changes:
-        store(session, "move" if old else "add", board.start, old, new, actor)
+    save_batch(session, board.start, [("move" if old else "add", old, new) for old, new in changes],
+               actor=actor, label="Apply weekly suggestions")
     moved = {old.patient_id for old, _ in changes if old is not None}
     return {"child": board.book.child(board.child), "added": len(adds), "weekday": adds[0].weekday,
             "moved": sorted(board.book.child(value) for value in moved)}

@@ -15,13 +15,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 import hashlib
 import json
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import inspect, select, text
+from sqlalchemy.engine import Row
 from sqlalchemy.orm import Session
 
 from database.models import (
@@ -63,6 +64,8 @@ def _prepare_write(session: Session) -> None:
     connection = session.connection()
     if connection.dialect.name == "postgresql":
         connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": 0x46495853})
+    elif connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
     if not table_present(session):
         FixedScheduleEntry.__table__.create(connection, checkfirst=True)
 
@@ -296,6 +299,9 @@ def overview(session: Session, location_id: int | None, start_value: object = No
     starts = activation_date(session, location_id) if payload["inUse"] else None
     payload["inUseFrom"] = starts.isoformat() if starts else None
     payload["nextDays"] = next_days(session, location_id)
+    latest = _latest_change(session, location_id, today)
+    payload["undo"] = ({"id": latest.id, "label": json.loads(latest.new_value)["label"]}
+                       if latest else None)
     mine = [item for item in book.items if item.location_id == location_id]
     current = [item for item in mine if _covers(item, first_day(start, item.weekday))]
     upcoming = [item for item in mine if item.start_date > first_day(start, item.weekday)]
@@ -395,7 +401,7 @@ def _read_change(session: Session, body: dict, today: date) -> Change:
                         and _covers(item, when)), key=lambda item: _hhmm(item.slot_index))
         summary = _summary(book, old, None, when)
         summary["daySessions"] = [{"id": item.id, **_summary(book, item, None, when)["from"]} for item in group]
-        # SQLite can reuse an ID after deletion. Bind the review to the actual sessions,
+        # Legacy data can have reused IDs. Bind the review to the actual sessions,
         # their creation times, the selected row and the effective date.
         snapshot = [start, old.id, summary["daySessions"],
                     [(vars(item), book.created_at[item.id]) for item in group]]
@@ -479,6 +485,8 @@ def _summary(book: Book, old: Placement | None, new: Placement | None, when: dat
 
 def check_change(session: Session, body: dict, *, today: date | None = None) -> dict:
     """What a change would do, before staff save it. Writes nothing."""
+    if body.get("action") == "undo":
+        return _undo(session, body, today or today_ist())
     return _read_change(session, body, today or today_ist()).payload()
 
 
@@ -489,7 +497,7 @@ def ended(item: Placement, start: date) -> Placement | None:
 
 
 def store(session: Session, action: str, start: date, old: Placement | None, new: Placement | None,
-          actor: str) -> int | None:
+          actor: str, *, new_id: int | None = None) -> int | None:
     """Write one checked change with its audit row; returns the new slot's id."""
     row = None
     if old is not None:
@@ -499,7 +507,7 @@ def store(session: Session, action: str, start: date, old: Placement | None, new
         else:
             saved.end_date = left.end_date
     if new is not None:
-        row = FixedScheduleEntry(**{key: value for key, value in new.__dict__.items() if key != "id"},
+        row = FixedScheduleEntry(id=new_id, **{key: value for key, value in new.__dict__.items() if key != "id"},
                                  created_by=(actor or "staff")[:120])
         session.add(row)
 
@@ -513,21 +521,150 @@ def store(session: Session, action: str, start: date, old: Placement | None, new
     return row.id if row is not None else None
 
 
+def _snapshot(row: FixedScheduleEntry) -> dict:
+    return {col.name: value.isoformat() if isinstance(value := getattr(row, col.name), date) else value
+            for col in FixedScheduleEntry.__table__.columns}
+
+
+def _reserve_sqlite_ids(session: Session, count: int) -> range:
+    """Reserve IDs under the timetable write lock, including on pre-existing SQLite tables."""
+    connection = session.connection()
+    connection.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS fixed_schedule_sequence "
+        "(singleton INTEGER PRIMARY KEY CHECK (singleton = 1), last_id INTEGER NOT NULL)"
+    )
+    last = connection.exec_driver_sql("SELECT last_id FROM fixed_schedule_sequence").scalar()
+    if last is None:
+        # A deleted entry may exist only in a previous Undo snapshot.
+        last = 0
+        for before, after in session.execute(select(AuditLog.old_value, AuditLog.new_value).where(
+                AuditLog.action == "fixed_schedule_batch")):
+            for row in json.loads(before) + json.loads(after)["rows"]:
+                last = max(last, row["id"])
+    # Imported rows may be newer than the counter. Capture them even on a removal.
+    last = max(last, connection.exec_driver_sql("SELECT max(id) FROM fixed_schedule_entries").scalar() or 0)
+    connection.exec_driver_sql(
+        "INSERT INTO fixed_schedule_sequence (singleton, last_id) VALUES (1, ?) "
+        "ON CONFLICT(singleton) DO UPDATE SET last_id = excluded.last_id", (last + count,)
+    )
+    return range(last + 1, last + count + 1)
+
+
+def save_batch(session: Session, start: date, changes: list[tuple[str, Placement | None, Placement | None]],
+               *, actor: str, label: str) -> list[int | None]:
+    """Record exactly one undoable change for one staff confirmation."""
+    before = [_snapshot(session.get(FixedScheduleEntry, old.id)) for _, old, _ in changes if old is not None]
+    sqlite = session.connection().dialect.name == "sqlite"
+    ids = iter(_reserve_sqlite_ids(session, sum(new is not None for _, _, new in changes))) if sqlite else None
+    created = [store(session, action, start, old, new, actor,
+                     new_id=next(ids) if ids is not None and new is not None else None)
+               for action, old, new in changes]
+    after = []
+    for entry_id in sorted({row["id"] for row in before} | {value for value in created if value is not None}):
+        row = session.get(FixedScheduleEntry, entry_id)
+        if row is not None:
+            after.append(_snapshot(row))
+    placement = changes[0][1] or changes[0][2]
+    effective = min(first_day(start, item.weekday) for _, old, new in changes for item in (old, new) if item)
+    session.add(AuditLog(action="fixed_schedule_batch", entity=f"fixed-centre:{placement.location_id}",
+                         user=(actor or "staff")[:80], old_value=json.dumps(before),
+                         new_value=json.dumps({"rows": after, "effective": effective.isoformat(), "label": label})))
+    return created
+
+
+def _latest_change(session: Session, location_id: int, today: date) -> Row | None:
+    undone = set()
+    history = session.execute(select(AuditLog.id, AuditLog.action, AuditLog.old_value, AuditLog.new_value).where(
+        AuditLog.entity == f"fixed-centre:{location_id}",
+        AuditLog.action.in_(("fixed_schedule_batch", "fixed_schedule_undo")),
+    ).order_by(AuditLog.id.desc()))
+    for change in history:
+        if change.action == "fixed_schedule_undo":
+            undone.add(int(change.old_value))
+        elif change.id not in undone and _undo_effective(change) > today:
+            return change
+    return None
+
+
+def _undo_effective(change: Row) -> date:
+    return date.fromisoformat(json.loads(change.new_value)["effective"])
+
+
+def _undo(session: Session, body: dict, today: date, *, actor: str | None = None) -> dict:
+    location_id = _number(body, "locationId", "Choose a centre.")
+    version_id = _number(body, "versionId", "Review the latest change first.")
+    change = _latest_change(session, location_id, today)
+    if change is None or version_id != change.id:
+        raise ValueError("The latest change has changed. Refresh the timetable and review again.")
+    data = json.loads(change.new_value)
+    effective = _undo_effective(change)
+    before = {row["id"]: row for row in json.loads(change.old_value)}
+    after = {row["id"]: row for row in data["rows"]}
+    affected = before.keys() | after.keys()
+    current = {}
+    for entry_id in sorted(affected):
+        row = session.get(FixedScheduleEntry, entry_id, populate_existing=True)
+        if row is not None:
+            current[entry_id] = row
+    if {key: _snapshot(row) for key, row in current.items()} != after:
+        raise ValueError("The affected sessions have changed. Refresh the timetable and review again.")
+
+    restored = {}
+    for entry_id, values in before.items():
+        attributes = dict(values)
+        for field_name in ("start_date", "end_date"):
+            attributes[field_name] = date.fromisoformat(values[field_name]) if values[field_name] else None
+        attributes["created_at"] = datetime.fromisoformat(values["created_at"])
+        restored[entry_id] = FixedScheduleEntry(**attributes)
+    book = Book(session)
+    if location_id not in book.locations or not book.locations[location_id].active:
+        raise ValueError("Choose an active centre.")
+    book.items = [item for item in book.items if item.id not in affected]
+    book.items.extend(_placement(row) for row in restored.values())
+    for row in restored.values():
+        item = _placement(row)
+        future = max(item.start_date, first_day(effective, item.weekday))
+        if item.end_date is not None and item.end_date < future:
+            continue
+        problems = book.blocks(replace(item, start_date=future))
+        if problems:
+            raise ValueError("Undo would create a conflict. " + problems[0]["message"])
+
+    def described(rows):
+        return [_summary(book, None, _placement(row), effective)["to"] for row in rows
+                if row.end_date is None or row.end_date >= first_day(effective, row.weekday)]
+
+    if actor is not None:
+        for entry_id, row in current.items():
+            if entry_id not in restored:
+                session.delete(row)
+        for entry_id, row in restored.items():
+            if entry_id in current:
+                for col in FixedScheduleEntry.__table__.columns:
+                    setattr(current[entry_id], col.name, getattr(row, col.name))
+            else:
+                session.add(row)
+        session.add(AuditLog(action="fixed_schedule_undo", entity=f"fixed-centre:{location_id}",
+                             user=(actor or "staff")[:80], old_value=str(change.id)))
+    return {"action": "undo", "label": data["label"], "effective": effective.isoformat(),
+            "current": described(current.values()) if actor is None else [],
+            "restored": described(restored.values())}
+
+
 def save_change(session: Session, body: dict, *, actor: str, today: date | None = None) -> dict:
     """Save one checked change; a blocked change is refused."""
     _prepare_write(session)
-    if body.get("action") == "remove":
-        connection = session.connection()
-        if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
-            connection.exec_driver_sql("BEGIN IMMEDIATE")
+    if body.get("action") == "undo":
+        return _undo(session, body, today or today_ist(), actor=actor)
     change = _read_change(session, body, today or today_ist())
     if change.removals and body.get("removalVersion") != change.summary["removalVersion"]:
         raise ValueError("The sessions changed or the review expired. Refresh the timetable and review again.")
     if change.blocked:
         raise ValueError(" ".join(p["message"] for p in change.problems if p["level"] == "block"))
     if change.removals:
-        for item in change.removals:
-            store(session, "remove", change.start, item, None, actor)
+        save_batch(session, change.start, [("remove", item, None) for item in change.removals],
+                   actor=actor, label="Remove weekly sessions")
         return {**change.payload(), "entryId": None, "removed": len(change.removals)}
-    entry_id = store(session, change.action, change.start, change.old, change.new, actor)
+    entry_id, = save_batch(session, change.start, [(change.action, change.old, change.new)],
+                           actor=actor, label=f"{change.action.capitalize()} weekly session")
     return {**change.payload(), "entryId": entry_id}

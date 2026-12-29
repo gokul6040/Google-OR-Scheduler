@@ -302,7 +302,11 @@ def test_replaced_session_is_not_removed_by_an_old_confirmation(clinic, scope, r
     other["removalVersion"] = check_change(s, other, today=TODAY)["removalVersion"]
     save_change(s, other, actor="other", today=TODAY)
     s.commit()
-    assert clinic.add("N", "G", 8) == second
+    replacement = clinic.add("N", "G", 8)
+    assert replacement != second
+    # Simulate an older SQLite database that already reused an ID.
+    s.get(FixedScheduleEntry, replacement).id = second
+    s.commit()
     before = snapshot(s)
     body.update(removeScope=scope, reviewedIds=[first, second], removalVersion=review["removalVersion"])
     with pytest.raises(ValueError, match="review again"):

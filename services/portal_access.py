@@ -1,5 +1,5 @@
 """HTTP access boundary shared by all portal routes and workflow adapters."""
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from http.cookies import SimpleCookie
 import os
 import secrets
@@ -94,12 +94,16 @@ def account_body(request) -> dict:
     return body
 
 
+def _doctor_date(day: str) -> date:
+    if day not in {"today", "tomorrow"}:
+        raise ValueError("Choose Today or Tomorrow.")
+    return datetime.now(ZoneInfo("Asia/Kolkata")).date() + timedelta(days=day == "tomorrow")
+
+
 def doctor_schedule(store: Accounts, identity: dict, day: str) -> dict:
     from database.models import Appointment, AppointmentStatus, Department, Location, Patient
     from scheduling.slot_config import slot_label
-    if day not in {"today", "tomorrow"}:
-        raise ValueError("Choose Today or Tomorrow.")
-    target = datetime.now(ZoneInfo("Asia/Kolkata")).date() + timedelta(days=day == "tomorrow")
+    target = _doctor_date(day)
     with store.sessions() as session:
         rows = session.execute(select(Appointment, Patient.name, Patient.patient_code,
                                       Department.name, Location.name)
@@ -118,6 +122,46 @@ def doctor_schedule(store: Accounts, identity: dict, day: str) -> dict:
         return {"date": target.isoformat(),
                 "sessions": [item for item in items if item["status"] in active],
                 "cancellations": [item for item in items if item["status"] in cancelled]}
+
+
+def doctor_centre_calendar(store: Accounts, identity: dict, day: str) -> dict:
+    """Show scheduled appointments at the linked clinician's primary centre."""
+    from database.models import Appointment, AppointmentStatus, Department, Location, Patient, Therapist
+    from scheduling.slot_config import slot_label, slot_window
+
+    target = _doctor_date(day)
+    with store.sessions() as session:
+        doctor = session.get(Therapist, identity["clinicianId"])
+        centre = session.get(Location, doctor.location_id) if doctor and doctor.active else None
+        if centre is None or not centre.active:
+            raise ValueError("Your account needs an active assigned centre to view its calendar.")
+        clinicians = session.execute(
+            select(Therapist.id, Therapist.name, Department.name)
+            .join(Department, Therapist.department_id == Department.id)
+            .where(Therapist.location_id == centre.id, Therapist.active.is_(True))
+            .order_by(Therapist.name, Therapist.id)
+        ).all()
+        appointments = session.execute(
+            select(Appointment.therapist_id, Appointment.slot_index, Patient.name,
+                   Department.name, Appointment.status)
+            .join(Patient, Appointment.patient_id == Patient.id)
+            .join(Department, Appointment.department_id == Department.id)
+            .join(Therapist, Appointment.therapist_id == Therapist.id)
+            .where(Appointment.date == target, Appointment.location_id == centre.id,
+                   Therapist.location_id == centre.id, Therapist.active.is_(True),
+                   Appointment.status.in_((AppointmentStatus.CONFIRMED, AppointmentStatus.PENDING_CONFIRMATION)))
+            .order_by(Appointment.id)
+        ).all()
+        slots = sorted({row.slot_index for row in appointments},
+                       key=lambda slot: (slot_window(slot) or (1440, 1440), slot))
+        return {
+            "date": target.isoformat(), "centre": centre.name,
+            "clinicians": [{"id": value, "name": name, "therapy": therapy} for value, name, therapy in clinicians],
+            "times": [{"slot": slot, "label": slot_label(slot)} for slot in slots],
+            "sessions": [{"clinicianId": clinician, "slot": slot, "patient": name or "Patient",
+                          "therapy": therapy, "status": status.value}
+                         for clinician, slot, name, therapy, status in appointments],
+        }
 
 
 def dispatch(request) -> bool:
@@ -212,15 +256,16 @@ def _dispatch(request) -> bool:
             return True
         raise ApiError(403, "Change your temporary password first.")
     if identity["role"] == "doctor":
-        if path == "/api/doctor/schedule" and request.command == "GET":
+        if path in {"/api/doctor/schedule", "/api/doctor/centre-calendar"} and request.command == "GET":
             from urllib.parse import parse_qs
             day = parse_qs(urlsplit(request.path).query).get("day", ["today"])[0]
-            request.send_json(doctor_schedule(store, identity, day))
+            view = doctor_schedule if path.endswith("/schedule") else doctor_centre_calendar
+            request.send_json(view(store, identity, day))
             return True
         if path in {"/", "/doctor", "/index.html"} and request.command == "GET":
             shell(request)
             return True
-        raise ApiError(403, "Your account can only view your own Today and Tomorrow sessions.")
+        raise ApiError(403, "Your account has read-only access to My sessions and Centre calendar.")
     if path in {"/users", "/users/existing"} and request.command == "GET":
         shell(request)
         return True
