@@ -661,7 +661,8 @@ def _apply_reports_locked(flow, reports: dict, plan_start: date | None, *, windo
             key = hashlib.sha256(f"offer:{offer.token}".encode()).hexdigest()
             job = session.scalar(select(FlowJob).where(FlowJob.event_key == key))
             if (not job or job.kind != "OFFER" or job.status not in {
-                    "QUEUED", "RETRY_WAIT", "BLOCKED", "WAITING_FOR_CONTACT", "WAITING_FOR_SYNC", "WAITING_FOR_ENABLE"} or job.message_id):
+                    "QUEUED", "RETRY_WAIT", "BLOCKED", "WAITING_FOR_CONTACT", "WAITING_FOR_SYNC", "WAITING_FOR_ENABLE",
+                    "WAITING_FOR_DAILY_SEND"} or job.message_id):
                 continue
             changed_recipient = number != offer.recipient
             if not changed_recipient and job.status != "WAITING_FOR_SYNC":
@@ -673,7 +674,7 @@ def _apply_reports_locked(flow, reports: dict, plan_start: date | None, *, windo
             offer.recipient = number
             # Explicitly rejected attempts can follow corrected contacts, but a
             # source import must not erase their retry delay/configuration pause.
-            if job.status in {"RETRY_WAIT", "BLOCKED"}:
+            if job.status in {"RETRY_WAIT", "BLOCKED", "WAITING_FOR_DAILY_SEND"}:
                 flow._audit(session, "flow_offer_recipient_updated", f"offer:{offer.token}")
                 continue
             if flow.live and flow.message_mode == "session" and flow._session_deadline(session, number) <= time.time():

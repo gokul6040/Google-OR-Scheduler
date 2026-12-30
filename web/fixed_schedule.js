@@ -117,7 +117,10 @@
       <div class="schedule-toolbar">
         <div class="fixed-day-controls">
           <div class="perspective-switcher fixed-days" role="group" aria-label="Choose day">${data.days.map((day) =>
-            `<button type="button" data-fixed-day="${day.weekday}" class="${day.weekday === view.day ? "active" : ""}" aria-pressed="${day.weekday === view.day}">${escapeHtml(day.name)}</button>`).join("")}</div>
+            `<button type="button" data-fixed-day="${day.weekday}" class="${day.weekday === view.day ? "active" : ""}" aria-pressed="${day.weekday === view.day}">
+              <span>${escapeHtml(day.name)}</span>
+              <time datetime="${escapeHtml(day.date)}">${escapeHtml(formatDate(parseLocalDate(day.date), { day: "numeric", month: "short" }))}</time>
+            </button>`).join("")}</div>
         </div>
         <button type="button" class="secondary-button" id="fixedUndo" ${data.undo ? "" : "disabled"}
           title="${escapeHtml(data.undo?.label || "No upcoming change to undo")}">Undo last change</button>
@@ -220,8 +223,8 @@
     const label = blocked ? "Can’t be used" : "Needs review";
     const mark = entry.problems.length ? `<span class="fixed-mark" title="${escapeHtml(entry.problems.map((p) => p.message).join(" "))}">${icon("alert")}<span class="visually-hidden">${label}</span></span>` : "";
     return `<button type="button" draggable="true" class="appointment-card fixed-card${blocked ? " is-blocked" : entry.problems.length ? " has-warning" : ""}" data-fixed-entry="${entry.id}">
-      <strong>${escapeHtml(entry.patientName)}</strong><small>${escapeHtml(entry.patientCode)} · ${escapeHtml(entry.therapy)}</small>
-      ${entry.endDate ? `<small>Until ${escapeHtml(shortDate(entry.endDate))}</small>` : ""}${mark}</button>`;
+      <strong>${escapeHtml(entry.patientName)}</strong><small>${escapeHtml(entry.patientCode)}</small>
+      ${mark}</button>`;
   }
 
   function renderDay() {

@@ -252,6 +252,16 @@ def dispatch(request: Any, *, prefix: str = "/workflow") -> None:
         request.send_json({"error": "This action is unavailable in main operations"}, 404)
         return
     instance = instance if password_free else runtime()
+    if relative in {"/api/daily-whatsapp/preview", "/api/daily-whatsapp/send"} and request.command == "POST":
+        from main_workflow.daily_whatsapp import daily_send
+
+        body = request.read_json()
+        actor = (getattr(request, "portal_user", None) or {}).get("email", instance.flow.admin_id)
+        try:
+            request.send_json(daily_send(instance.flow, body, release=relative.endswith("/send"), actor=actor))
+        except ValueError as exc:
+            request.send_json({"error": str(exc)}, 409)
+        return
     if relative == "/api/zoho/refresh" and request.command in {"GET", "POST"}:
         # Staff "Refresh from Zoho": the nightly import, run now in the background.
         from main_workflow.refresh import read_status, start_refresh
@@ -362,8 +372,10 @@ def dispatch_root(request: Any) -> bool:
             import json
 
             from services.portal_auth import enabled as portal_enabled
+            from services.therapy_schedule_template import manual_daily_send
             content = ("window.therapyWorkspace=" + json.dumps({"apiPrefix": "", "dataSource": data_source(), "localNoAuth": local_no_auth(),
                        "requiresAccessKey": requires_access_key() and not local_no_auth() and not portal_enabled(),
+                       "manualDailyWhatsApp": manual_daily_send(runtime().flow),
                        "live": getattr(runtime().flow, "messaging_enabled", runtime().flow.live)}) + ";").encode()
         else:
             content = assets[path].read_bytes()

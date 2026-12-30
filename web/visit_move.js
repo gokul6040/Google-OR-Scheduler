@@ -39,7 +39,9 @@
     // No choice to make (decided 27 Nov 2026: "just click and apply"): Apply confirms the new
     // times; before 11 AM for tomorrow the 11 AM WhatsApp carries them instead.
     return autoOffer
-      ? '<p class="move-note">Before 11 AM for tomorrow: the 11 AM WhatsApp will carry the new times.</p>'
+      ? (manualDailyWhatsApp
+        ? '<p class="move-note">The new times will be included when staff send tomorrow’s WhatsApp batch.</p>'
+        : '<p class="move-note">Before 11 AM for tomorrow: the 11 AM WhatsApp will carry the new times.</p>')
       : "";
   }
 

@@ -59,7 +59,7 @@ class Reliability:
         now = datetime.utcnow()
         for job in session.scalars(select(FlowJob).where(FlowJob.kind.in_(OUTBOUND),
                 FlowJob.status.in_(("QUEUED", "RETRY_WAIT", "WAITING_FOR_CONTACT", "BLOCKED",
-                                   "WAITING_FOR_SYNC", "WAITING_FOR_ENABLE")),
+                                   "WAITING_FOR_SYNC", "WAITING_FOR_ENABLE", "WAITING_FOR_DAILY_SEND")),
                 or_(FlowJob.deadline_at <= now, (FlowJob.status == "RETRY_WAIT") &
                     (FlowJob.next_attempt_at <= now)))):
             if job.deadline_at and job.deadline_at <= now:

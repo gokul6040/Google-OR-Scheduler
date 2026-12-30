@@ -27,6 +27,7 @@ class MainWorkflow(FlowTest):
     button_prefix = "mw"
     compact_state = True  # Staff screens get only the selected date's children.
     background_planning = True  # Also applies when main uses retained test data.
+    manual_daily_whatsapp = True
 
     def __init__(self, engine: Engine, config: WorkflowConfig, *, send=None) -> None:
         # Do not call FlowTest.__init__: it owns test storage and fictional seeds.

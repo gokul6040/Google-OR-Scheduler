@@ -131,6 +131,7 @@ function therapyClass(name) {
 
 const testWorkspace = /^\/test(?:\/|$)/.test(location.pathname);
 const mainWorkflowWorkspace = Boolean(window.therapyWorkspace) || /^\/workflow(?:\/|$)/.test(location.pathname);
+const manualDailyWhatsApp = Boolean(window.therapyWorkspace?.manualDailyWhatsApp);
 const workflowWorkspace = testWorkspace || mainWorkflowWorkspace;
 const workflowPrefix = window.therapyWorkspace?.apiPrefix ?? (mainWorkflowWorkspace ? '/workflow' : '/test');
 const savePreviewLabel = result => result.autoOfferOnSave
@@ -379,6 +380,8 @@ async function loadSchedule() {
     state.currentDate = calendarDay("today");
   }
   const showingTomorrow = sameDate(calendarDay("tomorrow"), state.currentDate);
+  const dailyWhatsApp = $("#dailyWhatsApp");
+  if (dailyWhatsApp) dailyWhatsApp.hidden = !(manualDailyWhatsApp && showingTomorrow);
   $$('[data-calendar-day]').forEach((button) => {
     const active = (button.dataset.calendarDay === "tomorrow") === showingTomorrow;
     button.classList.toggle("active", active);
@@ -517,6 +520,67 @@ function renderSchedule() {
 function updateDateDisplay() {
   $("#dateDisplay").textContent = formatDate(state.currentDate, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 }
+
+async function confirmDailyWhatsApp() {
+  if (!manualDailyWhatsApp || !sameDate(calendarDay("tomorrow"), state.currentDate)) return;
+  const centre = state.schedule?.locations.find(item => String(item.id) === state.filters.location);
+  if (!centre) {
+    toast("Choose a centre", "Select one centre in Daily Schedule filters before sending WhatsApp.", "error");
+    return;
+  }
+  if ($("#dailyWhatsAppConfirm")) return;
+  const payload = { date: isoDate(state.currentDate), locationId: centre.id };
+  const post = (action, extra = {}) => api(`/api/daily-whatsapp/${action}`, {
+    method: "POST", body: JSON.stringify({ ...payload, ...extra }),
+  });
+  const dialog = document.createElement("dialog");
+  dialog.id = "dailyWhatsAppConfirm";
+  dialog.className = "visit-move-dialog";
+  dialog.setAttribute("aria-labelledby", "dailyWhatsAppTitle");
+  dialog.innerHTML = `<div class="visit-move-head"><h3 id="dailyWhatsAppTitle">Send tomorrow’s WhatsApp?</h3></div>
+    <div class="visit-move-body" data-send-body><p role="status">Checking the saved appointments…</p></div>`;
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+  const body = $("[data-send-body]", dialog);
+  const cancel = '<button type="button" class="secondary-button" data-send-cancel>Cancel</button>';
+  const bindCancel = () => { $("[data-send-cancel]", body).onclick = () => dialog.close(); };
+  let preview;
+  try {
+    preview = await post("preview");
+  } catch (error) {
+    if (!dialog.open) return;
+    body.innerHTML = `<p class="move-error" role="alert">${escapeHtml(error.message)}</p><div class="move-actions">${cancel}</div>`;
+    bindCancel();
+    return;
+  }
+  if (!dialog.open) return;
+  body.innerHTML = `<p><strong>${escapeHtml(preview.centre)}</strong> · ${escapeHtml(formatDate(parseLocalDate(preview.date), { weekday: "long", day: "numeric", month: "long", year: "numeric" }))}</p>
+    <p>${preview.messages ? `${preview.families} eligible ${preview.families === 1 ? "family" : "families"} · ${preview.messages} unsent ${preview.messages === 1 ? "message" : "messages"}` : "No eligible unsent messages for this centre."}</p>
+    ${preview.messages && !window.therapyWorkspace?.live ? '<p class="move-note">Preview mode. Sending is simulated.</p>' : ""}
+    <p data-send-error class="move-error" role="alert" hidden></p>
+    <div class="move-actions">${cancel}${preview.messages ? '<button type="button" class="primary-button" data-send-yes>Yes, send</button>' : ""}</div>`;
+  bindCancel();
+  $("[data-send-cancel]", body).focus();
+  const yes = $("[data-send-yes]", body);
+  if (!yes) return;
+  yes.onclick = async () => {
+    yes.disabled = true;
+    $("[data-send-cancel]", body).disabled = true;
+    try {
+      const result = await post("send", { version: preview.version });
+      dialog.close();
+      toast("WhatsApp queued", `${result.queued} queued for ${preview.centre}. Check Operations for delivery status.`);
+    } catch (error) {
+      const hint = $("[data-send-error]", body);
+      hint.textContent = error.message;
+      hint.hidden = false;
+      $("[data-send-cancel]", body).disabled = false;
+    }
+  };
+}
+
+$("#dailyWhatsApp")?.addEventListener("click", confirmDailyWhatsApp);
 
 // A gap between two shown sessions is a break; it is "Lunch" when a shown doctor lunches then.
 function calendarGap(session, next, doctors) {
@@ -2928,14 +2992,16 @@ function showReplacementCandidates(groups) {
       $("#replacementReview", drawer).innerHTML = `<h3>${escapeHtml(item.name)}</h3><p>${escapeHtml(item.code)} · ${data.slots.length} session(s) · ${data.slots.map(slot => escapeHtml(slot.time)).join(", ")}</p>${data.warnings.length ? `<div class="replacement-warnings" role="status"><strong>${data.warnings.length} warning(s) — admin can override</strong><ul>${data.warnings.map(warning => `<li>${escapeHtml(warning.message)}</li>`).join("")}</ul><p>Reserve anyway confirms your choice and records these warnings.</p></div>` : '<div class="replacement-match">No scheduling mismatches found.</div>'}`;
       const autoOffer = canMessage && data.autoOffer === true;
       $("#replacementConfirm", drawer).textContent = autoOffer
-        ? (data.warnings.length ? "Reserve anyway & send WhatsApp at 11 AM" : "Add & send WhatsApp at 11 AM")
+        ? (manualDailyWhatsApp ? (data.warnings.length ? "Reserve anyway & queue WhatsApp" : "Add & queue WhatsApp")
+          : (data.warnings.length ? "Reserve anyway & send WhatsApp at 11 AM" : "Add & send WhatsApp at 11 AM"))
         : (data.warnings.length ? "Reserve anyway without messaging" : "Confirm without messaging");
       $("#replacementConfirm", drawer).disabled = false;
       if(canMessage) $("#replacementMessage", drawer).textContent = data.warnings.length ? "Send offer anyway & wait for confirmation" : "Send offer & wait for confirmation";
       $("#replacementMessage", drawer).hidden = autoOffer;
       $("#replacementMessage", drawer).disabled = !canMessage || autoOffer;
       $("#replacementFooterNote", drawer).textContent = autoOffer
-        ? "Before 11 AM: this child gets the WhatsApp offer with everyone else at 11 AM and stays pending until the parent replies."
+        ? (manualDailyWhatsApp ? "This offer waits until staff send tomorrow’s batch for this centre."
+          : "Before 11 AM: this child gets the WhatsApp offer with everyone else at 11 AM and stays pending until the parent replies.")
         : `Without messaging confirms immediately.${canMessage ? " Sending an offer holds the slot as pending until the parent replies Yes. In preview mode, no real message is sent." : " No message is sent."}`;
       $("#replacementReview", drawer).scrollIntoView({behavior:"smooth",block:"nearest"});
     } catch (error) {if(current() && latest === version) {$("#replacementError",drawer).hidden=false; $("#replacementError",drawer).textContent=error.message;}}
@@ -3063,7 +3129,7 @@ function showReplacementCandidates(groups) {
       toast(message ? "Offer saved" : "Slot reserved", result.message_note
         ? `${bookingPatient.name}: ${result.message_note}`
         : message
-        ? `${bookingPatient.name}: ${formatStatus(result.status)}. ${result.autoOffer ? "The WhatsApp offer goes at 11 AM with everyone else." : "Track the offer and reply in WhatsApp controls."}`
+        ? `${bookingPatient.name}: ${formatStatus(result.status)}. ${result.autoOffer ? (manualDailyWhatsApp ? "The offer is waiting for tomorrow’s WhatsApp batch." : "The WhatsApp offer goes at 11 AM with everyone else.") : "Track the offer and reply in WhatsApp controls."}`
         : `${bookingPatient.name}: ${result.appointment_ids.length} session(s) confirmed without messaging.`);
       state.overview=await api("/api/overview");await loadSchedule();
       if(state.activeView==="operations") await loadOperationsView();

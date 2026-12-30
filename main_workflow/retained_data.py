@@ -160,9 +160,9 @@ class ExistingTestWorkflow(MainWorkflow):
             job.error = "Messaging is OFF in the main app; no send was attempted"
         return job
 
-    def _publish(self, session, target: date, appointment_id: int | None = None) -> int:
+    def _publish(self, session, target: date, appointment_id: int | None = None, *, immediate: bool = False) -> int:
         newest = session.scalar(select(func.max(FlowJob.id))) or 0
-        count = FlowTest._publish(self, session, target, appointment_id)
+        count = FlowTest._publish(self, session, target, appointment_id, immediate=immediate)
         if self.live and not self.messaging_enabled:
             # Fence in the saving transaction, before another deployed test
             # worker can see a QUEUED/contact-waiting offer and send it.

@@ -217,11 +217,13 @@ def reserve_with_offer(adapter, instance, source_id: int | None) -> None:
                             therapist_id=body["therapistId"], department_id=body["departmentId"],
                             location_id=body["locationId"])
         target = opening.date
+        location_id = opening.location_id
     else:
         with instance.flow.sessions() as session:
             source = session.get(web_app.Appointment, source_id)
             target = source.date if source is not None else None
-    auto = target is not None and staff_addition_auto_offer(instance.flow, target)
+            location_id = source.location_id if source is not None else None
+    auto = target is not None and staff_addition_auto_offer(instance.flow, target, location_id)
     if body.get("mode") != "with_messaging" and not auto:
         if source_id is None:
             adapter.empty_slot_reservation(body, True)
@@ -235,6 +237,7 @@ def reserve_with_offer(adapter, instance, source_id: int | None) -> None:
             whole_visit=body.get("wholeVisit", True) if source_id is not None else False,
             override_warnings=body.get("overrideWarnings", False),
             fallback_without_message=auto and body.get("mode") != "with_messaging",
+            immediate=not auto and body.get("mode") == "with_messaging",
         )
     except ValueError as exc:
         raise web_app.ApiError(409, str(exc)) from exc

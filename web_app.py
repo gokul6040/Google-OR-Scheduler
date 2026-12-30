@@ -1990,7 +1990,7 @@ def move_options_payload(body: dict[str, Any]) -> dict[str, Any]:
                     and now - v["created"] >= MOVE_OPTION_TTL]:
             previews.pop(key, None)
         previews[token] = {"kind": "move", "created": now, "dragged": dragged, "result": result}
-    return {**result, "token": token, "autoOffer": staff_addition_auto_offer_for(appointment.date)}
+    return {**result, "token": token, "autoOffer": staff_addition_auto_offer_for(appointment.date, appointment.location_id)}
 
 
 def fixed_move_payload(body: dict, *, save: bool) -> dict:
@@ -2131,14 +2131,14 @@ def history_apply_payload(body: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def staff_addition_auto_offer_for(target: date | None) -> bool:
-    """True when a staff addition for ``target`` will join the 11:00 WhatsApp offers."""
+def staff_addition_auto_offer_for(target: date | None, location_id: int | None = None) -> bool:
+    """True when a staff addition will join the initial daily WhatsApp offers."""
     flow = (WORKSPACE_CONTEXT.get() or {}).get("flow")
     if flow is None or target is None:
         return False
     from services.therapy_schedule_template import staff_addition_auto_offer
 
-    return staff_addition_auto_offer(flow, target)
+    return staff_addition_auto_offer(flow, target, location_id)
 
 
 class TherapySchedulerHandler(SimpleHTTPRequestHandler):
@@ -3145,7 +3145,8 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
                 if not save:
                     result = preview_admin_reservation(session, appointment_id, patient_id, body.get("wholeVisit", True))
                     result["autoOffer"] = staff_addition_auto_offer_for(
-                        date.fromisoformat(result["slots"][0]["date"]) if result.get("slots") else None)
+                        date.fromisoformat(result["slots"][0]["date"]) if result.get("slots") else None,
+                        session.get(Appointment, appointment_id).location_id)
                 else:
                     result = reserve_admin_slot(
                         session, source_id=appointment_id, patient_id=patient_id,
@@ -3193,7 +3194,7 @@ class TherapySchedulerHandler(SimpleHTTPRequestHandler):
                     result["message"] = "Appointment confirmed without messaging"
                 else:
                     result = preview_empty_slot(session, opening, body["patientId"])
-                    result["autoOffer"] = staff_addition_auto_offer_for(opening.date)
+                    result["autoOffer"] = staff_addition_auto_offer_for(opening.date, opening.location_id)
         except ValueError as exc:
             raise ApiError(HTTPStatus.CONFLICT, str(exc)) from exc
         self.send_json(result)

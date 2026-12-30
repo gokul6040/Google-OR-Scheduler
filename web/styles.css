@@ -700,7 +700,10 @@ input::placeholder, textarea::placeholder { color: var(--ink-400); }
 }
 
 /* ---- Shifts ------------------------------------------------------------------- */
-.shift-view-picker { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; color: var(--ink-600); font-size: .74rem; font-weight: 700; }
+.daily-schedule-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin-left: auto; }
+.daily-schedule-actions:has(> [hidden]:first-child + [hidden]) { display: none; }
+.daily-schedule-actions > [hidden] { display: none; }
+.shift-view-picker { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-600); font-size: .74rem; font-weight: 700; }
 .shift-view-picker[hidden] { display: none; }
 .shift-view-picker select { min-height: 34px; padding: 5px 30px 5px 10px; font-size: .8rem; }
 .doctor-cell.off-shift { align-items: center; justify-content: center; color: var(--ink-400); background: repeating-linear-gradient(135deg, var(--ink-50) 0 6px, var(--ink-100) 6px 12px); font-size: .68rem; font-weight: 600; }
@@ -836,6 +839,8 @@ tr[data-open-therapist] { cursor: pointer; }
 .fixed-start input { width:auto; min-height: 34px; padding: 5px 10px; font-size: .8rem; }
 .fixed-day-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 32px; min-width: 0; max-width: 100%; }
 .fixed-days { flex-wrap: wrap; max-width: 100%; height: auto; }
+.fixed-days button { flex-direction: column; justify-content: center; min-height: 44px; gap: 2px; line-height: 1.2; }
+.fixed-days time { font-size: .7rem; font-weight: 500; font-variant-numeric: tabular-nums; }
 .fixed-navigation { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:18px; border-bottom:1px solid var(--ink-200); }
 .fixed-navigation [role=tablist] { display:flex; gap:26px; }
 .fixed-navigation [role=tab] { display:flex; align-items:center; gap:8px; padding:12px 2px; margin-bottom:-1px; background:none; border:0; border-bottom:3px solid transparent; font:inherit; font-size:.92rem; font-weight:600; color:var(--ink-600); cursor:pointer; }

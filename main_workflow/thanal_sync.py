@@ -375,7 +375,8 @@ def apply_snapshot(flow: Any, reports: dict, *, window: dict) -> dict:
                     "patients": roster, "profile": PROFILE}
         phones = {p["code"]: p.get("phone") for p in roster}
         for job in session.scalars(select(FlowJob).where(FlowJob.kind == "OFFER", FlowJob.status.in_(
-                ("QUEUED", "RETRY_WAIT", "WAITING_FOR_CONTACT", "WAITING_FOR_SYNC", "WAITING_FOR_ENABLE", "BLOCKED")))):
+                ("QUEUED", "RETRY_WAIT", "WAITING_FOR_CONTACT", "WAITING_FOR_SYNC", "WAITING_FOR_ENABLE",
+                 "WAITING_FOR_DAILY_SEND", "BLOCKED")))):
             if job.send_started_at is not None or job.message_id:
                 continue
             payload = json.loads(job.payload)

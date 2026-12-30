@@ -4,8 +4,8 @@ Centres switched to the Fixed Schedule are copied from it (services.fixed_copy) 
 planned; the solver plans the others. A holiday leaves its centre without new visits.
 
 Run as ``python -m main_workflow.daily_plan`` from the 02:00 IST job. Saving queues
-tomorrow's offers exactly like the staff Save button; the worker sends them from
-11:00 IST only in timed-template mode, so live messaging without it is refused.
+tomorrow's offers exactly like the staff Save button. Staff release them from
+Daily Schedule. Live messaging still requires the timed-template configuration.
 Sunday is closed, so the Saturday-night run (planning Sunday) does nothing.
 A run that already saved tomorrow does nothing; a failed check saves nothing and
 leaves a staff alert.
@@ -98,7 +98,7 @@ def plan_and_save(flow: Any, target: date, *, settings=None, attempts: int = 2) 
         raise ValueError("The night plan only saves tomorrow (Asia/Kolkata)")
     if flow.live and not scheduled_template_enabled(flow):
         raise ValueError("Live messaging is on without timed templates; saving now would send "
-                         "offers immediately instead of at 11:00. Nothing was saved.")
+                         "offers immediately instead of holding them for staff. Nothing was saved.")
     previous = already_saved(flow, target)
     if previous:
         return {"status": "ALREADY_SAVED", **previous}
@@ -161,7 +161,7 @@ def main() -> None:
     def refuse(*_args, **_kwargs):
         raise RuntimeError("The night plan never sends messages")
 
-    flow.send = refuse  # Offers are only queued; the worker sends them at 11:00 IST.
+    flow.send = refuse  # The night plan only prepares offers for staff release.
     target = flow.next_offer_date()
     try:
         if args.check:
@@ -179,7 +179,7 @@ def main() -> None:
         with flow.lock, flow.sessions.begin() as session:
             flow._job_warning(session, _alert_key(target), "Night plan incomplete — some centres not planned"
                               if isinstance(exc, PartlySaved) else "Night plan failed — nothing saved",
-                              f"{target.isoformat()}: {exc} Generate and save tomorrow's plan in the app before 11:00.")
+                              f"{target.isoformat()}: {exc} Generate and save tomorrow's plan before sending WhatsApp.")
         print(f"Night plan stopped for {target.isoformat()}: {exc}")
         raise SystemExit(1) from None
 

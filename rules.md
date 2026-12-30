@@ -267,10 +267,10 @@ choose; Undo and "Reset to initial plan" are always available.
   suggestion if the visit can now stay together.
 - **Implemented — move options expire after 15 minutes (26 Nov 2026).** Apply refuses
   options that are 15 minutes old or older, even if there have been no changes to the calendar.
-- **Implemented — WhatsApp follows today's flow.** Moved families' open offers close and unsent
-  messages stop (as staff cancel does). Before 11:00 for the next day, the 11:00 message carries the
-  new times; after 11:00 the move is confirmed without a WhatsApp message and staff call the
-  families. The done screen just says "Saved." with each family's old → new time (and "had said
+- **Implemented — WhatsApp follows the daily send flow.** Moved families' open offers close and unsent
+  messages stop (as staff cancel does). Before the centre releases tomorrow's batch, the held offer
+  carries the updated times. After release, a move without an explicit new offer is confirmed and
+  staff call the family. The done screen says "Saved." with each family's old → new time (and "had said
   Yes"); a WhatsApp note appears only when a message will actually go (27 Nov 2026). There is no choice to make in the move, Undo or
   Reset windows (decided 27 Nov 2026: "just click and apply"); staff pick an option and press
   Apply. The 23:00 push and the 07:00 re-push send the new times to Zoho.
@@ -400,7 +400,23 @@ staff adding a visit by hand with such a doctor: "Allow with a warning".
   planner skips only that therapy and still plans the rest, untick restores it, saved visits
   stay, plan label and payloads, manual booking warning and override, route validation).
 
-## Children staff add before 11:00 get the 11:00 WhatsApp — 24 November 2026
+## Manual WhatsApp send from Daily Schedule
+
+- **Implemented for main operations.** Tomorrow's timed therapy offers wait for staff to
+  confirm **Send WhatsApp** on the Tomorrow tab. The main daily batch no longer releases
+  automatically at 11:00. The night plan still prepares tomorrow's timetable and offers.
+- The action requires one active centre. Staff review the centre, date and eligible family
+  count before confirming. The backend rechecks saved appointments, offer eligibility and
+  the reviewed batch. Already released, sent and uncertain offers are never released again.
+  The existing worker dispatches the released offers and handles delivery and retry status.
+- Before that centre's first release, qualifying staff additions and moves join its pending batch.
+  An explicit one-family follow-up remains available through the existing messaging workflow.
+  Sending pauses, school messaging controls and consent rules still apply. Scheduled reminders
+  and separate cancellation notices keep their existing rules.
+- Covered by the main workflow tests in `tests/test_main_root_workflow.py` and the legacy
+  scheduling-time tests in `tests/test_therapy_schedule_template.py`.
+
+## Previous 11:00 behavior — legacy workflow
 
 User decision (24 Nov 2026): "AT 11 AM WHAT ALL PEOPLE ARE THERE, THEY SHOULD BE SENT - IF
 CANCELLED AND CHANGED ALL THAT NEW PPL SHOULD GET MSG". After 11:00: "they should click that
@@ -1013,8 +1029,8 @@ Every day's work prepares **tomorrow** (Asia/Kolkata). Times are IST.
 | Time | Step | Command |
 |---|---|---|
 | 00:00 | Import Zoho (existing `thanaljob`) | `main_workflow.sync --apply` |
-| 02:00 | Plan tomorrow, check it and save it; offers are only queued | `main_workflow.daily_plan` |
-| 11:00 | Worker sends the queued offers (timed templates; 09:00 until 23 Nov 2026) | existing worker |
+| 02:00 | Plan tomorrow, check it and save it; offers wait for staff release | `main_workflow.daily_plan` |
+| Staff confirmation | Release tomorrow's eligible offers for the selected centre | Daily Schedule → Tomorrow → Send WhatsApp |
 | 14:00 | One reminder to parents who have not replied (16:00 / +1 h for later sends) | existing worker |
 | 23:00 | Finalise unanswered sent offers as accepted (R-31) and push tomorrow to Zoho | `main_workflow.push --day tomorrow --apply` |
 | 07:00 | Re-push today's late changes (e.g. a late No becomes Cancelled) | `main_workflow.push --day today --apply` |
@@ -1031,7 +1047,7 @@ Every day's work prepares **tomorrow** (Asia/Kolkata). Times are IST.
   out at 02:00. The job never sends a message.
 - **Weekend:** Sunday is closed. The Saturday-night plan and the Saturday 23:00 /
   Sunday 07:00 pushes do nothing. Sunday's 02:00 run plans Monday, so Monday's
-  parents are messaged on Sunday from 11:00.
+  offers can be released by staff on Sunday.
 - **Unanswered at 23:00:** sent offers without a reply count as accepted and are
   pushed as Scheduled (existing R-31 rule; unsubscribed or undelivered ones stay for
   staff).
@@ -1477,8 +1493,8 @@ validation before activation.
   approved name, language, variable/button structure must be supplied/verified
   before enabling it. Switching an old queued offer to a different template
   profile is blocked rather than guessing missing parameters.
-- When timed sending is explicitly enabled, offers saved for tomorrow are held
-  until 11:00 IST on the preceding day. The worker queues at most one reminder
+- When timed sending is enabled in main operations, tomorrow's offers wait for
+  staff to release them. The legacy test workflow uses its 11:00 hold. The worker queues at most one reminder
   per offer from 14:00 IST, before the existing reply deadline (late offers: 16:00
   or one hour after sending; see "Reminder time" above). Sunday targets
   are skipped; Sunday processing can prepare Monday offers. Missed worker ticks

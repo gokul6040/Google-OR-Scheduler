@@ -847,7 +847,7 @@ class FlowTest(Reliability):
                 fields.update(daily_fields(sessions, malayalam))
         return fields
 
-    def _publish(self, session, target: date, appointment_id: int | None = None) -> int:
+    def _publish(self, session, target: date, appointment_id: int | None = None, *, immediate: bool = False) -> int:
         """Queue offers using the caller's transaction, without sending."""
         from flow_test.zoho_import import require_reconciled_source
 
@@ -928,7 +928,7 @@ class FlowTest(Reliability):
                 "token": token, "recipient": recipient, "fields": fields, "button_prefix": self.button_prefix,
             })
             if uses_daily_template(self):
-                schedule_initial_job(self, outgoing, json.loads(outgoing.payload), target)
+                schedule_initial_job(self, outgoing, json.loads(outgoing.payload), target, immediate=immediate)
             if self.live:
                 outgoing.deadline_at = min(DateTime.combine(a.date, slot_def(a.slot_index).start_time,
                     tzinfo=ZoneInfo("Asia/Kolkata")).astimezone(timezone.utc).replace(tzinfo=None) for a in items)
@@ -945,6 +945,7 @@ class FlowTest(Reliability):
         self, source_id: int | None, *, patient_id: int, request_id: str,
         preview_token: str, whole_visit: bool = True, override_warnings: bool = False,
         opening=None, fallback_without_message: bool = False,
+        immediate: bool = False,
     ) -> dict:
         """Atomically reserve a replacement (or an empty calendar slot) and queue its offer.
 
@@ -972,7 +973,7 @@ class FlowTest(Reliability):
             if not retry:
                 try:
                     with session.begin_nested():
-                        self._publish(session, appointment.date, appointment.id)
+                        self._publish(session, appointment.date, appointment.id, immediate=immediate)
                         session.flush()
                 except ValueError as exc:
                     if not fallback_without_message or "phone" not in str(exc):
@@ -1314,7 +1315,8 @@ class FlowTest(Reliability):
             key = hashlib.sha256(f"offer:{offer.token}".encode()).hexdigest()
             job = session.scalar(select(FlowJob).where(FlowJob.event_key == key))
             if job and job.status in {
-                "QUEUED", "RETRY_WAIT", "WAITING_FOR_CONTACT", "WAITING_FOR_SYNC", "WAITING_FOR_ENABLE", "BLOCKED", "UNSUBSCRIBED",
+                "QUEUED", "RETRY_WAIT", "WAITING_FOR_CONTACT", "WAITING_FOR_SYNC", "WAITING_FOR_ENABLE",
+                "WAITING_FOR_DAILY_SEND", "BLOCKED", "UNSUBSCRIBED",
             }:
                 job.status, job.error = "OBSOLETE", "Patient marked inactive before this offer was sent."
                 offer.state, offer.expires_at = "CLOSED", None

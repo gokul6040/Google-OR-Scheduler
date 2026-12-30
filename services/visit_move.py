@@ -658,27 +658,33 @@ def repair_options(plan: DayPlan, package: list[int], requested: int, *, seconds
 
 
 # ---------------------------------------------------------------------- applying a change
-def _close_offers(session: Session, flow, patient: Patient, changed_ids: set[int]) -> int:
+def _close_offers(session: Session, flow, patient: Patient, changed_ids: set[int], *,
+                  carry: set[int] | None = None) -> int:
     """Close the family's offers covering moved visits and stop their unsent messages (as staff cancel does)."""
     from flow_test.models import FlowJob, FlowOffer
+    from services.therapy_schedule_template import needs_daily_release
 
-    tokens = set()
+    tokens = {}
     for offer in session.scalars(select(FlowOffer).where(
             FlowOffer.patient_code == patient.patient_code,
             FlowOffer.state.in_(("PENDING", "CONFIRMED", "EXPIRED")))):
         if set(json.loads(offer.appointment_ids)) & changed_ids:
             offer.state, offer.expires_at = "CLOSED", None
-            tokens.add(offer.token)
+            tokens[offer.token] = set(json.loads(offer.appointment_ids))
     if tokens:
         for job in session.scalars(select(FlowJob).where(
                 FlowJob.kind.in_(("OFFER", "TEXT")), FlowJob.status.notin_(("SENT", "SIMULATED", "DONE", "OBSOLETE")))):
-            if json.loads(job.payload).get("token") in tokens:
+            payload = json.loads(job.payload)
+            if payload.get("token") in tokens:
+                if (carry is not None and job.kind == "OFFER" and job.attempts == 0
+                        and not job.send_started_at and needs_daily_release(flow, payload)):
+                    carry.update(tokens[payload["token"]] - changed_ids)
                 job.status, job.error = "OBSOLETE", "Staff moved a visit covered by this offer."
                 job.next_attempt_at = job.locked_until = job.locked_by = None
     return len(tokens)
 
 
-def _publish(session: Session, flow, rows: list[Appointment]) -> str | None:
+def _publish(session: Session, flow, rows: list[Appointment], *, immediate: bool = False) -> str | None:
     """Queue the family's offer for its new times (11:00 hold or straight away, as the flow decides)."""
     note = None
     # One offer per child per day and centre (see FlowTest._publish), even across separate visits.
@@ -686,7 +692,7 @@ def _publish(session: Session, flow, rows: list[Appointment]) -> str | None:
         first = next(a for a in rows if (a.date, a.location_id) == (day, location))
         try:
             with session.begin_nested():
-                flow._publish(session, first.date, first.id)
+                flow._publish(session, first.date, first.id, immediate=immediate)
                 session.flush()
         except ValueError as exc:
             if "phone" not in str(exc):
@@ -713,33 +719,38 @@ def apply_moves(session: Session, flow, plan: DayPlan, moves: dict[int, tuple[in
     if not changed:
         raise ValueError("Nothing to change: the visits are already there.")
     ensure_recorded(session, plan.day, actor)
-    auto = bool(flow) and staff_addition_auto_offer(flow, plan.day)
     # Exactly what this change does, so its own Undo can reverse only these visits.
     exact = {str(ident): [plan.rows[ident].slot_index, plan.rows[ident].bundle_id, move[0],
                           _target_bundle(move[1], plan.rows[ident].bundle_id)] for ident, move in changed.items()}
-    families: dict[int, list[Appointment]] = {}
+    families: dict[tuple[int, int], list[Appointment]] = {}
     for ident in changed:
-        families.setdefault(plan.rows[ident].patient_id, []).append(plan.rows[ident])
+        row = plan.rows[ident]
+        families.setdefault((row.patient_id, row.location_id), []).append(row)
     summary, notes = [], []
-    for patient_id, rows in families.items():
+    for (patient_id, location_id), rows in families.items():
+        auto = bool(flow) and staff_addition_auto_offer(flow, plan.day, location_id, session=session)
         patient = plan.patients.get(patient_id) or session.get(Patient, patient_id)
         before = {a.id: (hhmm(a.slot_index), a.status.value) for a in rows}
+        carry: set[int] = set()
         if flow is not None:
-            _close_offers(session, flow, patient, {a.id for a in rows})
+            _close_offers(session, flow, patient, {a.id for a in rows}, carry=carry if auto else None)
         for row in rows:
             slot, bundle = changed[row.id]
             row.slot_index = slot
             row.bundle_id = _target_bundle(bundle, row.bundle_id)
         note, offered = None, []
         if flow is not None:
-            if auto:  # Before 11:00 for tomorrow: the 11:00 message carries the new times.
+            if auto:
                 offered = [a for a in rows if a.status in (AppointmentStatus.PENDING_CONFIRMATION, AppointmentStatus.PROPOSED)]
+                if carry:
+                    offered.extend(session.scalars(select(Appointment).where(
+                        Appointment.id.in_(carry), Appointment.status == AppointmentStatus.PENDING_CONFIRMATION)))
             elif messaging == "send_offer":
                 offered = list(rows)
             for item in offered:
                 item.status = AppointmentStatus.PROPOSED
             if offered:
-                note = _publish(session, flow, offered)
+                note = _publish(session, flow, offered, immediate=not auto and messaging == "send_offer")
             if not auto and messaging == "confirm":
                 for item in rows:
                     item.status = AppointmentStatus.CONFIRMED
@@ -768,6 +779,7 @@ def _whatsapp_outcome(session: Session, flow, patient: Patient, rows: list[Appoi
     """What really happens on WhatsApp for this family after the move (and whether staff should call)."""
     from flow_test.models import FlowOffer, FlowOfferAppointment
     from services.school_messaging import is_school_name, school_messaging_on
+    from services.therapy_schedule_template import manual_daily_send
 
     if flow is None:
         return "No WhatsApp change.", True
@@ -775,6 +787,8 @@ def _whatsapp_outcome(session: Session, flow, patient: Patient, rows: list[Appoi
         FlowOfferAppointment, FlowOfferAppointment.token == FlowOffer.token).where(
         FlowOfferAppointment.appointment_id.in_([a.id for a in rows]), FlowOffer.state == "PENDING").limit(1))
     if queued:
+        if auto and manual_daily_send(flow):
+            return "The new times will be included when staff send tomorrow’s WhatsApp batch.", False
         return ("WhatsApp offer with the new times will go at 11 AM." if auto
                 else "WhatsApp offer with the new times is being sent now."), False
     if note:

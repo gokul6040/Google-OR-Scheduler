@@ -57,6 +57,82 @@ def payload(path, body=None, token=KEY):
     return status, json.loads(raw)
 
 
+def test_manual_daily_whatsapp_releases_only_the_reviewed_centre(root_main, monkeypatch, workflow_clock):
+    from datetime import timedelta
+    from database.models import AppointmentStatus, Location, Therapist, TreatmentRequirement
+    from flow_test import service as flow_service
+    from services import therapy_schedule_template as template
+
+    workflow_clock(DAY - timedelta(days=1), 10, 35)
+    clock = flow_service.datetime
+    monkeypatch.setattr(template, "datetime", clock)
+    flow = root_main.flow
+    flow.transport.mode = "template"
+    flow.transport.profile = template.PROFILE
+    flow.transport.timed_schedule = True
+    calls = []
+    monkeypatch.setattr(flow, "send", lambda kind, message: calls.append((kind, message)) or "simulated")
+    with flow.lock, flow.sessions.begin() as session:
+        appointment = session.scalars(select(Appointment).where(Appointment.date == DAY)).first()
+        centre_a = appointment.location_id
+        patient_a = session.get(Patient, appointment.patient_id).patient_code
+        centre = Location(name="Second test centre", capacity=4)
+        session.add(centre)
+        session.flush()
+        doctor = Therapist(name="Second centre therapist", therapist_code="SECOND-CENTRE",
+                           department_id=appointment.department_id, location_id=centre.id)
+        patient = session.scalar(select(Patient).where(Patient.patient_code == "TEST-A"))
+        session.add(doctor)
+        session.flush()
+        course = TreatmentRequirement(patient_id=patient.id, department_id=appointment.department_id,
+                                      assigned_therapist_id=doctor.id, location_id=centre.id,
+                                      sessions_per_week=1, sequence_order=0)
+        session.add(course)
+        session.flush()
+        session.add(Appointment(patient_id=patient.id, therapist_id=doctor.id, location_id=centre.id,
+                                department_id=appointment.department_id, treatment_requirement_id=course.id,
+                                date=DAY, slot_index=0, status=AppointmentStatus.PROPOSED))
+        session.flush()
+        assert flow._publish(session, DAY) == 2
+        centre_b = centre.id
+        assert all(job.status == template.DAILY_SEND_HOLD for job in session.scalars(select(FlowJob)))
+        # Reproduce a legacy timed offer which was already queued before deployment.
+        other = session.scalar(select(FlowOffer).where(FlowOffer.patient_code == "TEST-A"))
+        for job in session.scalars(select(FlowJob)):
+            params = json.loads(job.payload)
+            if params["token"] == other.token:
+                params.pop("daily_hold")
+                params["not_before"] = clock.now().timestamp()
+                job.payload, job.status = json.dumps(params), "QUEUED"
+    assert flow.drain() >= 1 and calls == []  # the sender holds even the old timed job
+    request_body = {"date": DAY.isoformat(), "locationId": centre_a}
+    preview = "/api/daily-whatsapp/preview"
+    send = "/api/daily-whatsapp/send"
+    assert payload(preview, request_body, token="wrong")[0] == 401
+    assert payload(preview, {"date": DAY.isoformat()})[0] == 409
+    assert payload(preview, dict(request_body, date=(DAY - timedelta(days=1)).isoformat()))[0] == 409
+    status, review = payload(preview, request_body)
+    assert status == 200 and review["families"] == review["messages"] == 1
+    assert calls == []
+    # Save a changed time and update the held offer before the second review.
+    with flow.lock, flow.sessions.begin() as session:
+        offer = session.scalar(select(FlowOffer).where(FlowOffer.patient_code == patient_a))
+        items = flow._offer_items(session, offer)
+        items[0].slot_index = 3
+        offer.snapshot = flow._snapshot(items)
+    assert payload(send, dict(request_body, version=review["version"]))[0] == 409
+    revised = payload(preview, request_body)[1]
+    status, result = payload(send, dict(request_body, version=revised["version"]))
+    assert status == 200 and result["queued"] == 1
+    assert calls == []
+    assert payload(send, dict(request_body, version=revised["version"]))[0] == 409
+    assert flow.drain() == 1
+    assert len(calls) == 1 and calls[0][1]["fields"]["patient_code"] == patient_a
+    assert "11:15" in calls[0][1]["fields"]["schedule"]
+    assert payload(preview, request_body)[1]["messages"] == 0
+    assert payload(preview, dict(request_body, locationId=centre_b))[1]["messages"] == 1
+
+
 def test_main_root_serves_full_app_and_existing_test_database(root_main, monkeypatch):
     import web_app
 

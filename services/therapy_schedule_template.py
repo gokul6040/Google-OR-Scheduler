@@ -143,9 +143,25 @@ def scheduled_template_enabled(flow: Any) -> bool:
 
 # First WhatsApp offers go out at this IST time on the day before the visit (decided 23 Nov 2026).
 OFFER_SEND_TIME = time(11)
+DAILY_SEND_HOLD = "WAITING_FOR_DAILY_SEND"
 
 
-def staff_addition_auto_offer(flow: Any, target: date) -> bool:
+def manual_daily_send(flow: Any) -> bool:
+    return bool(getattr(flow, "manual_daily_whatsapp", False) and scheduled_template_enabled(flow))
+
+
+def daily_send_key(target: date, location_id: int) -> str:
+    return f"daily-wa-send:{target.isoformat()}:{location_id}"
+
+
+def needs_daily_release(flow: Any, payload: dict) -> bool:
+    """Also fence unreleased offers queued before the manual workflow was installed."""
+    return ((payload.get("daily_hold") or manual_daily_send(flow)) and payload.get("template_timed") and
+            not any(payload.get(key) for key in ("reminder", "daily_released", "daily_immediate")))
+
+
+def staff_addition_auto_offer(flow: Any, target: date, location_id: int | None = None, *,
+                              session: Session | None = None) -> bool:
     """Before the 11:00 send, a child staff add for tomorrow joins the 11:00 WhatsApp offers.
 
     Decided 24 Nov 2026: "AT 11 AM WHAT ALL PEOPLE ARE THERE, THEY SHOULD BE SENT". After 11:00
@@ -154,19 +170,34 @@ def staff_addition_auto_offer(flow: Any, target: date) -> bool:
     next_day = getattr(flow, "next_offer_date", None)
     if next_day is None or target != next_day():
         return False
+    if manual_daily_send(flow):
+        if location_id is None:
+            return False
+        if session is not None:
+            return session.get(FlowSetting, daily_send_key(target, location_id)) is None
+        with flow.sessions() as db:
+            return db.get(FlowSetting, daily_send_key(target, location_id)) is None
     send_at = datetime.combine(target - timedelta(days=1), OFFER_SEND_TIME, tzinfo=IST)
     return datetime.now(IST) < send_at
 
 
-def schedule_initial_job(flow: Any, job: FlowJob, payload: dict, target: date) -> None:
+def schedule_initial_job(flow: Any, job: FlowJob, payload: dict, target: date, *, immediate: bool = False) -> None:
     """Hold saved tomorrow offers until OFFER_SEND_TIME (11:00) on the preceding IST day."""
     payload["template_profile"] = getattr(getattr(flow, "transport", None), "profile", PROFILE)
     if scheduled_template_enabled(flow):
-        send_at = datetime.combine(target - timedelta(days=1), OFFER_SEND_TIME, tzinfo=IST)
-        payload.update(template_timed=True, not_before=send_at.timestamp())
-        if datetime.now(IST) < send_at:
-            job.status = "RETRY_WAIT"
-            job.next_attempt_at = send_at.astimezone(timezone.utc).replace(tzinfo=None)
+        payload["template_timed"] = True
+        if manual_daily_send(flow):
+            if immediate:
+                payload["daily_immediate"] = True
+            else:
+                payload["daily_hold"] = True
+                job.status, job.next_attempt_at = DAILY_SEND_HOLD, None
+        else:
+            send_at = datetime.combine(target - timedelta(days=1), OFFER_SEND_TIME, tzinfo=IST)
+            payload["not_before"] = send_at.timestamp()
+            if datetime.now(IST) < send_at:
+                job.status = "RETRY_WAIT"
+                job.next_attempt_at = send_at.astimezone(timezone.utc).replace(tzinfo=None)
     job.payload = json.dumps(payload, ensure_ascii=False)
 
 
@@ -290,6 +321,13 @@ def prepare_template_job(flow: Any, session: Session, job: FlowJob, payload: dic
         return False
     if target.weekday() == 6 or target < now.date():
         flow._terminal(session, job, "The offer is for a past date or Sunday. Review the booking.")
+        return False
+    if needs_daily_release(flow, payload):
+        job.status, job.next_attempt_at = DAILY_SEND_HOLD, None
+        job.attempts = max(0, job.attempts - 1)
+        return False
+    if payload.get("daily_released") and target != now.date() + timedelta(days=1):
+        flow._terminal(session, job, "The manual daily send only covers tomorrow. Review the booking.")
         return False
     if target == now.date() and payload.get("reminder"):
         # A delayed reminder says "confirm for tomorrow"; on the visit day that wording
